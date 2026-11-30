@@ -165,6 +165,13 @@ I write these tools and libraries in my own time and give them away, because goo
 [![Email](https://img.shields.io/badge/Email-Contact-red?style=for-the-badge&logo=gmail)](mailto:nima.askari@gmail.com)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-Support-orange?style=for-the-badge&logo=ko-fi)](https://ko-fi.com/nimaltd)
 
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
+[SignPath Foundation](https://signpath.org), for the Windows installers. Who builds, reviews
+and approves each signing, and what libNIMA sends over the network, are in
+[CODE_SIGNING.md](CODE_SIGNING.md).
+
 ## License
 
 Apache License 2.0. See [LICENSE.md](LICENSE.md).
