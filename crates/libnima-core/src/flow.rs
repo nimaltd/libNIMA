@@ -2444,6 +2444,24 @@ fn say_files(result: &InstallResult, root: &Path, library: &Manifest, ui: &mut d
         ));
     }
 
+    for (path, names) in &result.unsure {
+        ui.say(item(
+            "check",
+            &format!(
+                "USER CODE {} kept as the project has it; {}'s differs",
+                names.join(", "),
+                library.name
+            ),
+            show(path, root),
+            Style::Warn,
+        ));
+        ui.say(report::detail(
+            "The last install was by libNIMA 1.4.1 or older, which kept no record of what the library had there, so \
+             libNIMA cannot tell your change from the library's. If it is the library's, delete the file and install \
+             again.",
+        ));
+    }
+
     for saved in &result.backups {
         ui.say(item_spans(
             "saved",

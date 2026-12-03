@@ -48,6 +48,8 @@ Files
 This was an update. The library replaced, what was yours kept.
 ```
 
+A section you never changed is the library's, and takes what the new version has there, so a library's own code in its sections is updated too.
+
 Put your settings, and anything else you add to a library file, inside those sections. Outside them, the next install replaces it. When that would lose something of yours, the file as it was is saved beside it first, and the report says why:
 
 ```

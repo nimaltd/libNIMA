@@ -164,6 +164,12 @@ in the project.
 Whatever the user writes between these two comments, in a file of the library's, survives every update. The rest of the file
 is the library's and is replaced.
 
+A library can put its own code in a section too, as a generator of add-ons does, and an update brings its new code there.
+The project's record keeps what the library had in each section, so a section that still holds that takes what the new
+version has, and only one the project changed is kept. A project last installed by libNIMA 1.4.1 or older has no such
+record: its sections are kept, and the run names each one that differs from the new version, as `check`. Delete the file
+and install again to take the library's.
+
 ```c
 /* USER CODE BEGIN EXAMPLE_CONFIGURATION */
 #define EXAMPLE_SIZE  8

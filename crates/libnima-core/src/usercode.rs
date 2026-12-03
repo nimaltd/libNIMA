@@ -10,7 +10,9 @@
 //! Every install copies the library's files afresh, so an update updates and a library
 //! the user broke by accident is put right. What sits between a BEGIN and its END is
 //! carried from the copy already in the project into the new file, in the section of
-//! the same name.
+//! the same name, when it is the user's: the record of each install keeps what the
+//! library had in each section, and a section that still holds that is the library's,
+//! and takes what the new version has.
 //!
 //! Files are handled as bytes. Only the markers have to be ASCII, and the user's text
 //! goes back exactly as it was, apart from its line endings, which follow the new file
@@ -64,6 +66,15 @@ impl Parsed<'_> {
         self.sections
             .iter()
             .any(|(_, first, last)| !blank_lines(&self.lines[*first..*last]))
+    }
+
+    /// Each section that has something in it, by name, with what it holds, as body_hash() says.
+    pub fn filled(&self) -> Vec<(&str, String)> {
+        self.sections
+            .iter()
+            .filter(|(_, first, last)| !blank_lines(&self.lines[*first..*last]))
+            .map(|(name, first, last)| (name.as_str(), body_hash(&self.lines[*first..*last])))
+            .collect()
     }
 }
 
@@ -158,7 +169,7 @@ pub fn line_ending(data: &[u8]) -> &'static [u8] {
 /// A new file with the user's sections from the old one put back in.
 pub struct Merge {
     pub data: Vec<u8>,
-    /// Sections carried over with something in them.
+    /// Sections carried over that hold something other than the new file has there.
     pub kept: Vec<String>,
     /// Sections of the old file with something in them that the new file has no
     /// section of the same name for.
@@ -173,6 +184,16 @@ pub struct Merge {
 /// `broken`. One with no markers at all is not broken: it simply has nothing to carry.
 /// An error comes from the new file, which is the library's mistake.
 pub fn merge(new: &[u8], old: &[u8]) -> Result<Merge, MarkerError> {
+    merge_where(new, old, |_, _| true)
+}
+
+/// As merge(), carrying only the sections `carry` takes, asked with each one's name and what
+/// the old file holds in it, as body_hash() says. The others keep what the new file has.
+pub fn merge_where(
+    new: &[u8],
+    old: &[u8],
+    carry: impl Fn(&str, &str) -> bool,
+) -> Result<Merge, MarkerError> {
     let fresh = parse(new)?;
     let (before, broken) = match parse(old) {
         Ok(parsed) => (parsed, None),
@@ -197,6 +218,11 @@ pub fn merge(new: &[u8], old: &[u8]) -> Result<Merge, MarkerError> {
         };
 
         let body = &before.lines[old_first..old_last];
+        let held = body_hash(body);
+
+        if !carry(name, &held) {
+            continue;
+        }
 
         bodies.push((
             *first,
@@ -206,7 +232,8 @@ pub fn merge(new: &[u8], old: &[u8]) -> Result<Merge, MarkerError> {
                 .collect(),
         ));
 
-        if !blank_lines(body) {
+        // One that holds what the new file has there anyway is not said to be kept.
+        if !blank_lines(body) && held != body_hash(&fresh.lines[*first..*last]) {
             kept.push(name.clone());
         }
     }
@@ -244,6 +271,27 @@ pub fn merge(new: &[u8], old: &[u8]) -> Result<Merge, MarkerError> {
         lost,
         broken,
     })
+}
+
+/// What a section holds, as a short hash. Line endings do not count, as in fingerprint().
+pub fn body_hash(lines: &[&[u8]]) -> String {
+    let lines: Vec<&[u8]> = lines.iter().map(|line| trim_byte_ending(line)).collect();
+
+    short_hash(&lines.join(&b'\n'))
+}
+
+/// Each section of a file, by name, with what it holds, as body_hash() says. None for a file
+/// whose markers do not pair.
+pub fn section_hashes(data: &[u8]) -> Vec<(String, String)> {
+    parse(data)
+        .map(|parsed| {
+            parsed
+                .sections
+                .iter()
+                .map(|(name, first, last)| (name.clone(), body_hash(&parsed.lines[*first..*last])))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// What a file holds outside its sections, as a short hash.
@@ -431,6 +479,73 @@ mod tests {
     #[test]
     fn a_new_file_that_does_not_pair_is_the_librarys_mistake() {
         assert!(merge(b"/* USER CODE BEGIN A */\n", LIBRARY).is_err());
+    }
+
+    #[test]
+    fn a_section_carry_does_not_take_keeps_the_new_files_text() {
+        let new = b"/* USER CODE BEGIN A */
+library two
+/* USER CODE END A */
+/* USER CODE BEGIN B */
+B default
+/* USER CODE END B */
+";
+        let old = b"/* USER CODE BEGIN A */
+library one
+/* USER CODE END A */
+/* USER CODE BEGIN B */
+mine
+/* USER CODE END B */
+";
+        let library_one = section_hashes(old)[0].1.clone();
+        let merged =
+            merge_where(new, old, |name, held| name != "A" || held != library_one).unwrap();
+
+        assert_eq!(
+            merged.data,
+            b"/* USER CODE BEGIN A */
+library two
+/* USER CODE END A */
+/* USER CODE BEGIN B */
+mine
+/* USER CODE END B */
+"
+        );
+        assert_eq!(merged.kept, ["B"]);
+    }
+
+    #[test]
+    fn a_section_that_holds_what_the_new_file_has_is_not_called_kept() {
+        let merged = merge(LIBRARY, LIBRARY).unwrap();
+
+        assert_eq!(merged.data, LIBRARY);
+        assert!(merged.kept.is_empty());
+    }
+
+    #[test]
+    fn a_section_hash_leaves_line_endings_out() {
+        let lf = section_hashes(
+            b"/* USER CODE BEGIN S */
+one
+/* USER CODE END S */
+",
+        );
+        let crlf = section_hashes(
+            b"/* USER CODE BEGIN S */
+one
+/* USER CODE END S */
+",
+        );
+        let other = section_hashes(
+            b"/* USER CODE BEGIN S */
+two
+/* USER CODE END S */
+",
+        );
+
+        assert_eq!(lf, crlf);
+        assert_ne!(lf, other);
+        assert_eq!(lf[0].0, "S");
     }
 
     #[test]

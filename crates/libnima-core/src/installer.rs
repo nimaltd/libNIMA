@@ -119,6 +119,13 @@ pub struct InstallResult {
     pub placed: Vec<PathBuf>,
     /// Each file whose USER CODE sections were carried into the new version.
     pub preserved: Vec<(PathBuf, Vec<String>)>,
+    /// An update from a record that kept no sections, from libNIMA 1.4.1 or older: each file whose sections were kept as
+    /// the project has them, by name, where they hold something other than the new version, which only the user can
+    /// tell to be theirs or the library's.
+    pub unsure: Vec<(PathBuf, Vec<String>)>,
+    /// What the library's copy of each file written holds in each USER CODE section, kept in the record, so the next
+    /// install can tell a section the user changed from one that still holds the library's text.
+    pub sections: Vec<(PathBuf, Vec<(String, String)>)>,
     pub backups: Vec<Saved>,
     /// What each file written holds outside its USER CODE sections, kept in the record so the next install
     /// can tell a hand edit there.
@@ -141,7 +148,7 @@ pub struct InstallResult {
 impl InstallResult {
     /// True when the user's work was found and kept.
     pub fn was_update(&self) -> bool {
-        !self.preserved.is_empty()
+        !self.preserved.is_empty() || !self.unsure.is_empty()
     }
 }
 
@@ -714,7 +721,10 @@ fn write_extra(
                     .and_then(Value::as_str),
                 _ => None,
             };
-            let reasons = match usercode::merge(&data, &old) {
+            let library_had = known_sections(previous, project_root, found);
+            let reasons = match usercode::merge_where(&data, &old, |name, held| {
+                is_users(library_had.as_ref(), name, held)
+            }) {
                 Ok(merged) => {
                     let reasons = extra_losses(&merged, &old, &data, known);
 
@@ -749,6 +759,9 @@ fn write_extra(
         }
     }
 
+    result
+        .sections
+        .push((found.to_path_buf(), usercode::section_hashes(&data)));
     result
         .extras
         .push((found.to_path_buf(), usercode::whole_fingerprint(&data)));
@@ -1005,6 +1018,7 @@ fn write_one(
     }
 
     let mut data = fs::read(source).map_err(|error| io_error(error, "read", source))?;
+    let sections = usercode::section_hashes(&data);
 
     // Installing in place: the file already is the library's own.
     if !paths::same(&paths::resolve(source), &paths::resolve(found)) {
@@ -1016,8 +1030,12 @@ fn write_one(
 
         if let Some(current) = current {
             let old = fs::read(&current).map_err(|error| io_error(error, "read", &current))?;
-            let merged =
-                usercode::merge(&data, &old).map_err(|error| InstallError(error.to_string()))?;
+            // A section that still holds what the library had there is the library's, and takes the new version's text.
+            let known = known_sections(previous, project_root, &current);
+            let merged = usercode::merge_where(&data, &old, |name, held| {
+                is_users(known.as_ref(), name, held)
+            })
+            .map_err(|error| InstallError(error.to_string()))?;
             let reasons = losses(&merged, &old, &data, &current, previous, project_root);
 
             if !reasons.is_empty() {
@@ -1031,9 +1049,16 @@ fn write_one(
             }
 
             if !merged.kept.is_empty() {
-                result
-                    .preserved
-                    .push((found.to_path_buf(), merged.kept.clone()));
+                // A record from before sections were kept cannot say whose they are.
+                if previous.is_some_and(|previous| previous.get("sections").is_none()) {
+                    result
+                        .unsure
+                        .push((found.to_path_buf(), merged.kept.clone()));
+                } else {
+                    result
+                        .preserved
+                        .push((found.to_path_buf(), merged.kept.clone()));
+                }
             }
 
             let moved = current != found;
@@ -1061,11 +1086,50 @@ fn write_one(
     }
 
     result.installed.push(found.to_path_buf());
+    result.sections.push((found.to_path_buf(), sections));
     result
         .fingerprints
         .push((found.to_path_buf(), usercode::fingerprint(&data)));
 
     Ok(())
+}
+
+/// What the library had in each USER CODE section of a file when the last install wrote it, by name, as body_hash() says.
+/// None when the record does not say: one from libNIMA 1.4.1 or older, or a file the last install did not write.
+fn known_sections(
+    previous: Option<&Value>,
+    project_root: Option<&Path>,
+    path: &Path,
+) -> Option<Map<String, Value>> {
+    previous?
+        .get("sections")?
+        .get(relative_text(path, project_root?))?
+        .as_object()
+        .cloned()
+}
+
+/// Whether a section of a file the last install wrote is the user's: it no longer holds what the library had there.
+/// One the record does not name is kept, as nothing says it is not the user's.
+fn is_users(known: Option<&Map<String, Value>>, name: &str, held: &str) -> bool {
+    known
+        .and_then(|known| known.get(name))
+        .and_then(Value::as_str)
+        != Some(held)
+}
+
+/// Whether a library file holds something of the user's in its USER CODE sections: a section with something in it that
+/// no longer holds what the library had there. A record from before sections were kept cannot say, so then any section
+/// with something in it is the user's.
+fn sections_hold_users(parsed: &usercode::Parsed, entry: &Value, relative: &str) -> bool {
+    let Some(sections) = entry.get("sections") else {
+        return parsed.holds_something();
+    };
+    let known = sections.get(relative).and_then(Value::as_object);
+
+    parsed
+        .filled()
+        .iter()
+        .any(|(name, held)| is_users(known, name, held))
 }
 
 /// Where the last install put a library file that this version puts elsewhere.
@@ -1171,11 +1235,11 @@ fn holds_user_work(path: &Path, previous: &Value, project_root: &Path) -> bool {
         return true;
     };
 
-    if parsed.holds_something() {
+    let relative = relative_text(path, project_root);
+
+    if sections_hold_users(&parsed, previous, &relative) {
         return true;
     }
-
-    let relative = relative_text(path, project_root);
 
     previous
         .get("fingerprints")
@@ -1451,6 +1515,21 @@ fn record_install(
         fingerprints.insert(relative_text(path, project_root), json!(value));
     }
 
+    let mut sections = Map::new();
+
+    for (path, held) in &result.sections {
+        if held.is_empty() {
+            continue;
+        }
+
+        let named: Map<String, Value> = held
+            .iter()
+            .map(|(name, hash)| (name.clone(), json!(hash)))
+            .collect();
+
+        sections.insert(relative_text(path, project_root), Value::Object(named));
+    }
+
     let mut extras = Map::new();
 
     for (path, value) in &result.extras {
@@ -1529,6 +1608,9 @@ fn record_install(
             "blocks": kept("blocks"),
             "ran": kept("ran"),
             "fingerprints": fingerprints,
+            // What the library had in each USER CODE section of each file, so the next install can tell a section the
+            // user changed, which it keeps, from one that still holds the library's text, which takes the new version's.
+            "sections": sections,
             // What the library's copy of each extra held, the whole of it, in the library's folder and in the project's,
             // so an install or an uninstall can tell a hand edit and save it first, and what it held outside its USER
             // CODE sections, so a change there is told from the user's text in a section.
@@ -1948,7 +2030,7 @@ fn what_is_yours(path: &Path, entry: &Value, project_root: &Path) -> Option<Stri
         return Some("it was changed outside its USER CODE sections".to_string());
     }
 
-    if parsed.holds_something() {
+    if sections_hold_users(&parsed, entry, &relative) {
         return Some(
             "it has something between its USER CODE lines, such as your settings".to_string(),
         );

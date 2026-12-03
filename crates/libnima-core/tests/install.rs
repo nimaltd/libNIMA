@@ -2294,3 +2294,262 @@ fn a_library_no_build_has_is_not_said_to_be_done() {
         ui.out()
     );
 }
+
+// ----------------------------------------------------------------------------
+// USER CODE sections that hold the library's own code
+// ----------------------------------------------------------------------------
+
+/// A source whose own code sits between USER CODE lines, as an add-on generator writes it.
+fn addon(state: &str, apply: &str) -> String {
+    format!(
+        "#include \"demo.h\"\n/* USER CODE BEGIN state_read */\n{state}\n/* USER CODE END state_read */\n/* USER CODE BEGIN apply */\n{apply}\n/* USER CODE END apply */\n"
+    )
+}
+
+const ADDON: &str = "headers: [inc/demo.h]\nsources: [src/demo.c, src/demo_addon.c]\n";
+
+#[test]
+fn a_section_the_project_never_touched_takes_the_librarys_new_code() {
+    let root = tempfile::tempdir().unwrap();
+    let first = version(
+        root.path(),
+        "v1",
+        "demo",
+        ADDON,
+        &[("src/demo_addon.c", &addon("read(1);", "apply(1);"))],
+    );
+    let second = version(
+        root.path(),
+        "v2",
+        "demo",
+        ADDON,
+        &[("src/demo_addon.c", &addon("read(2);", "apply(1);"))],
+    );
+    let project = stm32_project(root.path());
+
+    installed(&project, &first, "demo");
+    let ui = installed(&project, &second, "demo");
+
+    assert_eq!(
+        read(project.join("demo/src/demo_addon.c")),
+        addon("read(2);", "apply(1);")
+    );
+    assert!(!ui.out().contains("your USER CODE"), "{}", ui.out());
+    assert!(!ui.out().contains("check"), "{}", ui.out());
+    assert!(backups(&project.join("demo/src"), "demo_addon.c").is_empty());
+    assert!(
+        record(&project)["demo"]["sections"]["demo/src/demo_addon.c"]["state_read"].is_string()
+    );
+}
+
+#[test]
+fn a_section_the_project_changed_stays_and_the_others_take_the_librarys() {
+    let root = tempfile::tempdir().unwrap();
+    let first = version(
+        root.path(),
+        "v1",
+        "demo",
+        ADDON,
+        &[("src/demo_addon.c", &addon("read(1);", "apply(1);"))],
+    );
+    let second = version(
+        root.path(),
+        "v2",
+        "demo",
+        ADDON,
+        &[("src/demo_addon.c", &addon("read(2);", "apply(2);"))],
+    );
+    let project = stm32_project(root.path());
+
+    installed(&project, &first, "demo");
+    write(
+        project.join("demo/src/demo_addon.c"),
+        &addon("read(1);", "mine();"),
+    );
+
+    let ui = installed(&project, &second, "demo");
+
+    assert_eq!(
+        read(project.join("demo/src/demo_addon.c")),
+        addon("read(2);", "mine();")
+    );
+    assert!(ui.out().contains("your USER CODE apply"), "{}", ui.out());
+    assert!(!ui.out().contains("state_read"), "{}", ui.out());
+
+    // Still the project's on the next update, even when the library's code there changes again.
+    let third = version(
+        root.path(),
+        "v3",
+        "demo",
+        ADDON,
+        &[("src/demo_addon.c", &addon("read(3);", "apply(3);"))],
+    );
+    installed(&project, &third, "demo");
+
+    assert_eq!(
+        read(project.join("demo/src/demo_addon.c")),
+        addon("read(3);", "mine();")
+    );
+}
+
+#[test]
+fn a_section_the_project_made_what_the_library_had_is_the_librarys_again() {
+    let root = tempfile::tempdir().unwrap();
+    let first = version(
+        root.path(),
+        "v1",
+        "demo",
+        "headers:\n  - inc/demo.h\n  - inc/demo_config.h\n",
+        &[("inc/demo_config.h", CONFIG)],
+    );
+    let second = version(
+        root.path(),
+        "v2",
+        "demo",
+        "headers:\n  - inc/demo.h\n  - inc/demo_config.h\n",
+        &[(
+            "inc/demo_config.h",
+            &CONFIG.replace("DEMO_SIZE 8", "DEMO_SIZE 16"),
+        )],
+    );
+    let project = stm32_project(root.path());
+    let config = project.join("demo/inc/demo_config.h");
+
+    installed(&project, &first, "demo");
+    write(&config, &CONFIG.replace("DEMO_SIZE 8", "DEMO_SIZE 64"));
+    installed(&project, &first, "demo");
+    assert!(read(&config).contains("DEMO_SIZE 64"));
+
+    // Set back to the library's own value, it follows the library again.
+    write(&config, CONFIG);
+    installed(&project, &second, "demo");
+    assert!(read(&config).contains("DEMO_SIZE 16"), "{}", read(&config));
+}
+
+#[test]
+fn an_update_from_a_record_without_sections_keeps_them_and_says_to_check() {
+    let root = tempfile::tempdir().unwrap();
+    let first = version(
+        root.path(),
+        "v1",
+        "demo",
+        ADDON,
+        &[("src/demo_addon.c", &addon("read(1);", "apply(1);"))],
+    );
+    let second = version(
+        root.path(),
+        "v2",
+        "demo",
+        ADDON,
+        &[("src/demo_addon.c", &addon("read(2);", "apply(1);"))],
+    );
+    let project = stm32_project(root.path());
+
+    installed(&project, &first, "demo");
+
+    // As libNIMA 1.4.1 wrote it.
+    let path = project.join(".libnima.json");
+    let mut written: serde_json::Value = serde_json::from_str(&read(&path)).unwrap();
+    written["libraries"]["demo"]
+        .as_object_mut()
+        .unwrap()
+        .remove("sections");
+    write(&path, &serde_json::to_string_pretty(&written).unwrap());
+
+    let ui = installed(&project, &second, "demo");
+
+    assert_eq!(
+        read(project.join("demo/src/demo_addon.c")),
+        addon("read(1);", "apply(1);")
+    );
+    assert!(
+        ui.out()
+            .contains("USER CODE state_read kept as the project has it; demo's differs"),
+        "{}",
+        ui.out()
+    );
+    assert!(
+        ui.out().contains("delete the file and install"),
+        "{}",
+        ui.out()
+    );
+    assert!(!ui.out().contains("your USER CODE"), "{}", ui.out());
+
+    // Deleted, it comes back as the library has it, and the next update follows the library.
+    fs::remove_file(project.join("demo/src/demo_addon.c")).unwrap();
+    installed(&project, &second, "demo");
+    assert_eq!(
+        read(project.join("demo/src/demo_addon.c")),
+        addon("read(2);", "apply(1);")
+    );
+
+    let third = version(
+        root.path(),
+        "v3",
+        "demo",
+        ADDON,
+        &[("src/demo_addon.c", &addon("read(3);", "apply(3);"))],
+    );
+    let ui = installed(&project, &third, "demo");
+    assert_eq!(
+        read(project.join("demo/src/demo_addon.c")),
+        addon("read(3);", "apply(3);")
+    );
+    assert!(!ui.out().contains("check"), "{}", ui.out());
+}
+
+#[test]
+fn a_product_file_keeps_the_section_it_changed_and_takes_the_librarys_others() {
+    let root = tempfile::tempdir().unwrap();
+    let body = format!("{DEMO_CODE}extras:\n  - root: tools\n");
+    let first = version(
+        root.path(),
+        "v1",
+        "demo",
+        &body,
+        &[("tools/cb.c", &addon("read(1);", "apply(1);"))],
+    );
+    let second = version(
+        root.path(),
+        "v2",
+        "demo",
+        &body,
+        &[("tools/cb.c", &addon("read(2);", "apply(2);"))],
+    );
+    let project = stm32_project(root.path());
+
+    installed(&project, &first, "demo");
+    write(project.join("tools/cb.c"), &addon("mine();", "apply(1);"));
+
+    let ui = installed(&project, &second, "demo");
+
+    assert_eq!(
+        read(project.join("tools/cb.c")),
+        addon("mine();", "apply(2);")
+    );
+    assert!(
+        ui.out().contains("your USER CODE state_read"),
+        "{}",
+        ui.out()
+    );
+}
+
+#[test]
+fn a_dropped_file_whose_sections_hold_only_the_librarys_code_goes_unsaved() {
+    let root = tempfile::tempdir().unwrap();
+    let first = version(
+        root.path(),
+        "v1",
+        "demo",
+        ADDON,
+        &[("src/demo_addon.c", &addon("read(1);", "apply(1);"))],
+    );
+    let second = version(root.path(), "v2", "demo", DEMO_CODE, &[]);
+    let project = stm32_project(root.path());
+
+    installed(&project, &first, "demo");
+    installed(&project, &second, "demo");
+
+    assert!(!project.join("demo/src/demo_addon.c").exists());
+    assert!(backups(&project.join("demo/src"), "demo_addon.c").is_empty());
+}
