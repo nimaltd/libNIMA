@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.2
 
 - A USER CODE section that still holds what the library had there takes what the new version has on an update, and only one the project changed is kept. A library's own code in its sections, as an add-on generator writes it, never reached a project again once installed: each update kept the project's old copy, said "your USER CODE" of it, and the build used the old code. The record now keeps what the library had in each section of each file, so the next update can tell. A project last installed by libNIMA 1.4.1 or older has no such record yet: its sections are kept, and each that differs from the new version is named, with how to take the library's.
 - "Kept your USER CODE" names only sections that hold something other than the new version has there.
