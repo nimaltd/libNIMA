@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.5.0
 
 - `version_header` in libnima.yml names a .h file that libNIMA writes from `version`, such as `src/ee24_version.h` with `EE24_VERSION_MAJOR`, `_MINOR`, `_PATCH`, `EE24_VERSION_STRING` made from the three, and `EE24_VERSION`, one number to compare in `#if` with `EE24_VERSION_OF(4, 1, 0)`. Every install and update writes it from `version`, whatever the repository's copy says. The editor writes the repository's copy whenever it saves libnima.yml, so the library builds without libNIMA too, and `--lint` says when that copy is missing or says another version.
 - `version` in libnima.yml is the library's version, written there only, and comes ahead of the `@version` tag of the first header, which is read only for a library without one. `--lint` says when the two differ. New writes `version` from what the folder says.
