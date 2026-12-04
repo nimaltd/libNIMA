@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `version_header` in libnima.yml names a .h file that libNIMA writes from `version`, such as `src/ee24_version.h` with `EE24_VERSION_MAJOR`, `_MINOR`, `_PATCH`, `EE24_VERSION_STRING` made from the three, and `EE24_VERSION`, one number to compare in `#if` with `EE24_VERSION_OF(4, 1, 0)`. Every install and update writes it from `version`, whatever the repository's copy says. The editor writes the repository's copy whenever it saves libnima.yml, so the library builds without libNIMA too, and `--lint` says when that copy is missing or says another version.
+- `version` in libnima.yml is the library's version, written there only, and comes ahead of the `@version` tag of the first header, which is read only for a library without one. `--lint` says when the two differ. New writes `version` from what the folder says.
+
 ## 1.4.2
 
 - A USER CODE section that still holds what the library had there takes what the new version has on an update, and only one the project changed is kept. A library's own code in its sections, as an add-on generator writes it, never reached a project again once installed: each update kept the project's old copy, said "your USER CODE" of it, and the build used the old code. The record now keeps what the library had in each section of each file, so the next update can tell. A project last installed by libNIMA 1.4.1 or older has no such record yet: its sections are kept, and each that differs from the new version is named, with how to take the library's.

@@ -677,9 +677,19 @@ fn a_zip_for_a_newer_libnima_leaves_the_project_as_it_was() {
 // ----------------------------------------------------------------------------
 
 #[test]
-fn the_header_wins_over_a_version_left_in_the_file() {
+fn the_file_wins_over_a_tag_left_in_the_header() {
     let found = loaded(
         "version: 1.0.0\nheaders:\n  - inc/demo.h\n",
+        &[("inc/demo.h", "/**\n * @version 2.3.4\n */\n")],
+    );
+
+    assert_eq!(found.version, "1.0.0");
+}
+
+#[test]
+fn the_header_is_read_for_a_file_without_a_version() {
+    let found = loaded(
+        "headers:\n  - inc/demo.h\n",
         &[("inc/demo.h", "/**\n * @version 2.3.4\n */\n")],
     );
 

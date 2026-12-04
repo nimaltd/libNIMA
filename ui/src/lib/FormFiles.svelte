@@ -80,7 +80,7 @@
       {#if leaf === "headers" && index === 0 && place === "headers"}
         <span class="note main">the one to #include</span>
       {:else if leaf === "headers" && index > 0 && place === "headers"}
-        <button class="small" title="The first header is the one to #include, and its @version is the library's" onclick={() => makeFirst(index)}>
+        <button class="small" title="The first header is the one to #include" onclick={() => makeFirst(index)}>
           Make it first
         </button>
       {/if}

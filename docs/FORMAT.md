@@ -38,7 +38,8 @@ description: Driver for the X chip # one line, shown while installing
 repository: https://github.com/owner/example  # where it comes from
 license: Apache-2.0                # the licence's SPDX name
 platform: [stm32, zephyr]          # one of stm32, zephyr, esp32, arduino and pio, or a list
-version: 1.0.0                     # only when the first header has no @version tag
+version: 1.0.0                     # the library's version, written here only
+version_header: src/example_version.h  # a .h file libNIMA writes from the version
 kind: driver                       # driver, middleware, rtos, protocol, filesystem, utility or bsp
 category: sensor                   # sensor, storage, display, communication, wireless,
                                    # rtos, timing, power, input, math or system
@@ -114,18 +115,60 @@ platform's section is refused, since a misspelt one would quietly do nothing.
 
 ### The version
 
-Leave `version` out. libNIMA reads the version from the `@version` tag in the file comment of the first header listed, so it
-is written in the code and nowhere else:
+`version` is the library's version, written here and nowhere else:
 
-```c
-/**
- * @file        example.h
- * @version     2.0.0
- */
+```yaml
+version: 2.0.0
 ```
 
 It is three numbers, as a requirement's minimum is, since it is what another library's minimum is compared with. `--lint`
-says when it is something else, or there is none, and when a `version:` says another than the tag; the tag is the one used.
+says when it is something else, or there is none.
+
+A library with no `version` is read from the `@version` tag in the file comment of its first header, as libNIMA 1.4 and
+older read every library. When both are there and differ, `--lint` says so, and `version` is the one used: take the tag out,
+so the number is written in one place.
+
+### version_header
+
+The code can say its own version with the number written only in `version`: `version_header` names a .h file of the
+library's, and libNIMA writes it from `version`.
+
+```yaml
+version: 4.0.0
+version_header: src/ee24_version.h
+```
+
+```c
+#define EE24_VERSION_MAJOR      4
+#define EE24_VERSION_MINOR      0
+#define EE24_VERSION_PATCH      0
+#define EE24_VERSION            /* one number, for #if */
+#define EE24_VERSION_STRING     /* "4.0.0", made from the three numbers */
+```
+
+Each name starts with the library's name in capitals, with any character but a letter or a digit as `_`, so a name starting
+with a digit cannot have the file. `EE24_VERSION_STRING` is made from the three numbers, so a hand edit of one changes it too.
+`EE24_VERSION` compares in `#if`, with `EE24_VERSION_OF` to write the other side:
+
+```c
+#if EE24_VERSION >= EE24_VERSION_OF(4, 1, 0)
+```
+
+It holds a minor and a patch up to 255 and a major up to 65535, and works where an `int` is 16 bits, as on an AVR.
+
+Every install writes the file into the library's folder from `version`, whatever the repository's copy says, and every
+update writes it again. The library's own header includes it as any other file:
+
+```c
+#include "ee24_version.h"
+```
+
+Keep a copy in the repository too, so the library builds without libNIMA: from a clone, the Arduino Library Manager or the
+PlatformIO Registry. The window's editor writes that copy whenever it saves libnima.yml, and `--lint` says when it is missing
+or is not what libNIMA writes. Change the version in `version`, never in the file.
+
+libNIMA reads `version_header` from 1.5.0. An older one leaves the file out, unless `headers` lists it, so give
+`requires.libnima: 1.5.0`, or list the file under `headers` too. `--lint` says when neither is done.
 
 ### requires.libraries
 

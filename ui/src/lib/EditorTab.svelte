@@ -12,7 +12,7 @@
     indentOnInput,
     syntaxHighlighting,
   } from "@codemirror/language";
-  import { lintGutter, linter, lintKeymap, type Diagnostic } from "@codemirror/lint";
+  import { forceLinting, lintGutter, linter, lintKeymap, type Diagnostic } from "@codemirror/lint";
   import { highlightSelectionMatches, openSearchPanel, search, searchKeymap } from "@codemirror/search";
   import { Annotation, Compartment, EditorState } from "@codemirror/state";
   import {
@@ -266,6 +266,13 @@
     void refreshOutline();
     if (editor.mode === "text") {
       view.focus();
+    }
+  });
+
+  // Read again once saved: a save writes the version file, which the file may have said was missing.
+  $effect(() => {
+    if (view && editor.saved > 0) {
+      forceLinting(view);
     }
   });
 

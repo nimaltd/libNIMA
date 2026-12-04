@@ -173,6 +173,10 @@ fn warning_line(data: &crate::yaml::Mapping, warning: &str) -> Option<usize> {
         return data.line_of("version");
     }
 
+    if warning.starts_with("version_header ") {
+        return data.line_of("version_header");
+    }
+
     if let Some(key) = warning.strip_suffix(" is no key libNIMA reads, so it was left out") {
         return data.line_of(key);
     }

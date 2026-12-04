@@ -87,6 +87,8 @@ pub struct Found {
     pub repository: String,
     pub license: String,
     pub version: String,
+    /// The version file libNIMA writes, when the folder has one named after the library.
+    pub version_header: String,
     pub platforms: Vec<Platform>,
     pub headers: Vec<String>,
     pub sources: Vec<String>,
@@ -487,16 +489,35 @@ pub fn scan(folder: &Path, fallback: Option<Platform>) -> Found {
             .unwrap_or_default();
     }
 
-    // The first header's @version is read every time, so it is written nowhere else.
-    if found
+    // The version goes in version:, the one place it is written. The first header's @version says what the code is, so
+    // it comes ahead of what library.properties or library.json says.
+    if let Some(tagged) = found
         .headers
         .first()
         .and_then(|first| read_some(&folder.join(first)))
         .as_deref()
         .and_then(manifest::version_in)
-        .is_some()
     {
-        found.version.clear();
+        found.version = tagged;
+    }
+
+    // A version file of the library's, as libNIMA writes one: it is written from version:, and says the version when
+    // nothing else does.
+    let version_file = format!("{}_version.h", found.name.to_lowercase());
+
+    if let Some(path) = found
+        .headers
+        .iter()
+        .find(|path| paths::leaf(path).to_lowercase() == version_file)
+    {
+        if found.version.is_empty()
+            && let Some((major, minor, patch)) = read_some(&folder.join(path))
+                .and_then(|text| crate::versionfile::numbers_in(&text, &found.name))
+        {
+            found.version = format!("{major}.{minor}.{patch}");
+        }
+
+        found.version_header = path.clone();
     }
 
     found
@@ -556,6 +577,10 @@ pub fn first_file(found: &Found, oldest_libnima: &str) -> String {
 
     if !found.version.is_empty() {
         put(&["version"], json!(found.version));
+
+        if !found.version_header.is_empty() {
+            put(&["version_header"], json!(found.version_header));
+        }
     }
 
     put(&["requires", "libnima"], json!(oldest_libnima));
@@ -673,7 +698,10 @@ mod tests {
         assert_eq!(found.repository, "https://github.com/nimaltd/ee24");
         assert_eq!(found.license, "Apache-2.0");
         assert_eq!(found.platforms, [Platform::Stm32], "not from the tests");
-        assert_eq!(found.version, "", "the first header says it, every time");
+        assert_eq!(
+            found.version, "4.0.0",
+            "from the first header, for version:"
+        );
         assert_eq!(found.headers, ["src/ee24.h", "src/ee24_config.h"]);
         assert_eq!(found.sources, ["src/ee24.c"]);
         assert_eq!(
@@ -700,7 +728,8 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "{TOP}name: ee24\ndescription: Driver for a chip\nlicense: Apache-2.0\nplatform: stm32\n\n\
+                "{TOP}name: ee24\ndescription: Driver for a chip\nlicense: Apache-2.0\nplatform: stm32\n\
+                 version: 4.0.0\n\n\
                  requires:\n  libnima: 1.0.0\n\n\
                  headers:\n  - src/ee24.h\n\nsources:\n  - src/ee24.c\n\n\
                  extras:\n  - LICENSE.md\n  - README.md\n\n\

@@ -569,7 +569,9 @@ pub fn prepare(
     // and finding one half way would leave the project with half of each version.
     for entry in &library.code_files() {
         let path = library.root.join(&entry.source);
-        let data = fs::read(&path).map_err(|error| io_error(error, "read", &path))?;
+        let data = library
+            .source_data(entry)
+            .map_err(|error| io_error(error, "read", &path))?;
 
         if let Err(error) = usercode::parse(&data) {
             return Err(InstallError(format!(
@@ -648,7 +650,15 @@ fn own_files(
             )));
         }
 
-        if others.maker_of(&found).is_some() || !loses_nothing(&found, &source, is_code) {
+        let new = if is_code {
+            library.source_data(entry)
+        } else {
+            fs::read(&source)
+        };
+
+        if others.maker_of(&found).is_some()
+            || !new.is_ok_and(|new| loses_nothing(&found, &new, is_code))
+        {
             // An update stays in its folder, so only a first install can go somewhere else.
             let elsewhere = if previous.is_none() {
                 format!(", or install {} into another folder", library.name)
@@ -670,17 +680,17 @@ fn own_files(
 /// Whether writing the library's file over the one there would lose nothing. For code, the same outside the USER CODE
 /// sections, with each section that holds something carried into the new one. For an extra, which is copied as it is, the
 /// same.
-fn loses_nothing(found: &Path, source: &Path, is_code: bool) -> bool {
-    let (Ok(old), Ok(new)) = (fs::read(found), fs::read(source)) else {
+fn loses_nothing(found: &Path, new: &[u8], is_code: bool) -> bool {
+    let Ok(old) = fs::read(found) else {
         return false;
     };
 
     if !is_code {
-        return usercode::whole_fingerprint(&old) == usercode::whole_fingerprint(&new);
+        return usercode::whole_fingerprint(&old) == usercode::whole_fingerprint(new);
     }
 
-    usercode::fingerprint(&old) == usercode::fingerprint(&new)
-        && usercode::merge(&new, &old)
+    usercode::fingerprint(&old) == usercode::fingerprint(new)
+        && usercode::merge(new, &old)
             .is_ok_and(|merged| merged.lost.is_empty() && merged.broken.is_none())
 }
 
@@ -874,8 +884,14 @@ pub fn install_to(
         let found = destination.join(&entry.destination);
         let earlier = moved_code(previous.as_ref(), project_root, &found, &targets);
 
+        let source = library.root.join(&entry.source);
+        let data = library
+            .source_data(entry)
+            .map_err(|error| io_error(error, "read", &source))?;
+
         write_one(
-            &library.root.join(&entry.source),
+            &source,
+            data,
             &found,
             previous.as_ref(),
             project_root,
@@ -1002,10 +1018,13 @@ pub fn install_in_place(
 /// The copy already there is put aside first when replacing it would lose something of the user's: a section
 /// the new version has no place for, sections whose markers no longer pair, or a hand edit outside them.
 ///
+/// `data` is what the library's file holds, as `source_data` gives it: the version file is made, not read.
+///
 /// `earlier` is where the last install put this file, when the new version puts it in another folder. Its
 /// sections are carried into the new place, the same as from a copy already there.
 fn write_one(
     source: &Path,
+    mut data: Vec<u8>,
     found: &Path,
     previous: Option<&Value>,
     project_root: Option<&Path>,
@@ -1017,11 +1036,15 @@ fn write_one(
         fs::create_dir_all(parent).map_err(|error| io_error(error, "make", parent))?;
     }
 
-    let mut data = fs::read(source).map_err(|error| io_error(error, "read", source))?;
     let sections = usercode::section_hashes(&data);
 
-    // Installing in place: the file already is the library's own.
-    if !paths::same(&paths::resolve(source), &paths::resolve(found)) {
+    // Installing in place: the file already is the library's own, unless it is the version file, which is written from
+    // version: whatever the repository's copy says.
+    if paths::same(&paths::resolve(source), &paths::resolve(found)) {
+        if !fs::read(found).is_ok_and(|have| have == data) {
+            fs::write(found, &data).map_err(|error| io_error(error, "write", found))?;
+        }
+    } else {
         let current = if found.is_file() {
             Some(found.to_path_buf())
         } else {

@@ -1137,6 +1137,9 @@ pub struct Manifest {
     pub headers: Vec<FileEntry>,
     pub sources: Vec<FileEntry>,
     pub version: String,
+    /// The version file libNIMA writes from version:, where it goes in the library's folder. Not a file the library has
+    /// to have: written on every install, whatever the repository's copy says.
+    pub version_header: Option<FileEntry>,
     /// The project's own files: made when missing, and the user's from then on.
     pub once: Vec<FileEntry>,
     pub declared_include_dirs: Option<Vec<String>>,
@@ -1203,14 +1206,53 @@ impl Manifest {
         self.options.iter().find(|option| option.name == name)
     }
 
-    /// Headers and sources together, with those of the options taken. These are replaced
-    /// on every install.
+    /// Headers and sources together, with those of the options taken, and the version file. These are replaced on every
+    /// install.
     pub fn code_files(&self) -> Vec<&FileEntry> {
         let mut found: Vec<&FileEntry> = self.headers.iter().chain(&self.sources).collect();
         found.extend(self.chosen_options().flat_map(|option| &option.headers));
         found.extend(self.chosen_options().flat_map(|option| &option.sources));
 
+        if let Some(entry) = &self.version_header
+            && !found
+                .iter()
+                .any(|file| file.destination == entry.destination)
+        {
+            found.push(entry);
+        }
+
         found
+    }
+
+    /// Whether a path of the library's is the version file, which libNIMA writes rather than copies.
+    pub fn is_version_file(&self, source: &str) -> bool {
+        self.version_header
+            .as_ref()
+            .is_some_and(|entry| paths::clean_posix(source) == entry.source)
+    }
+
+    /// The version file as libNIMA writes it, when the library asks for one.
+    pub fn version_file(&self) -> Option<String> {
+        let entry = self.version_header.as_ref()?;
+
+        crate::versionfile::text(
+            &self.name,
+            paths::leaf(&entry.source),
+            version_tuple(&self.version)?,
+            &self.license,
+        )
+    }
+
+    /// What one of the library's files holds, as an install writes it: the version file as libNIMA makes it from
+    /// version:, and every other as the library has it.
+    pub fn source_data(&self, entry: &FileEntry) -> std::io::Result<Vec<u8>> {
+        if self.is_version_file(&entry.source)
+            && let Some(made) = self.version_file()
+        {
+            return Ok(made.into_bytes());
+        }
+
+        fs::read(self.root.join(&entry.source))
     }
 
     /// Every code file the manifest names, whatever is chosen, for checking it.
@@ -1239,6 +1281,7 @@ impl Manifest {
             .headers
             .iter()
             .chain(self.chosen_options().flat_map(|option| &option.headers))
+            .chain(&self.version_header)
             .map(FileEntry::folder)
             .collect();
 
@@ -1346,6 +1389,7 @@ impl Manifest {
             .headers
             .iter()
             .chain(&self.sources)
+            .chain(&self.version_header)
             .map(|entry| (entry.source.clone(), None))
             .collect();
         let mut shared = Vec::new();
@@ -1436,6 +1480,39 @@ fn header_version(root: &Path, headers: &[FileEntry]) -> Option<String> {
     let read = file.read(&mut buffer).ok()?;
 
     version_in(&String::from_utf8_lossy(&buffer[..read]))
+}
+
+/// What is wrong with a place for the version file, or None: one .h file in the library's folder.
+pub fn version_header_problem(place: &str) -> Option<String> {
+    let place = place.trim();
+
+    if place.is_empty() {
+        return Some(
+            "version_header names no file. Give one, like src/example_version.h".to_string(),
+        );
+    }
+
+    if let Some(reason) = unsafe_path(place) {
+        return Some(format!(
+            "version_header is {}, a place outside the library: {reason}. Give a .h file in the library's folder, like \
+             src/example_version.h",
+            quoted(place)
+        ));
+    }
+
+    if escapes(place) || place.contains(LIBRARY) || is_pattern(place) {
+        return Some(format!(
+            "version_header is {}. Give one .h file in the library's folder, like src/example_version.h",
+            quoted(place)
+        ));
+    }
+
+    (paths::suffix(place) != ".h").then(|| {
+        format!(
+            "version_header is {}, and the version file is a .h file, like src/example_version.h",
+            quoted(place)
+        )
+    })
 }
 
 /// A to or a root, checked and written with forward slashes: one place, never a
@@ -1845,10 +1922,53 @@ fn read_library(
     let headers = entries(root, headers, "headers")?;
     let sources = entries(root, sources, "sources")?;
 
-    // The version lives in the code, in the @version tag of the first header's file
-    // comment, so it cannot drift from what it describes. A version written here is only
-    // a fallback, for a header that does not carry one.
-    let version = header_version(root, &headers).unwrap_or_else(|| text_of("version"));
+    // The version is the one version: gives, written once for the whole library. One without it, as libraries were
+    // before, is read from the @version tag of its first header's file comment.
+    let version = Some(text_of("version"))
+        .filter(|version| !version.trim().is_empty())
+        .map(|version| version.trim().to_string())
+        .or_else(|| header_version(root, &headers))
+        .unwrap_or_default();
+
+    let version_header = match data.given("version_header") {
+        None => None,
+        Some(given) => {
+            let place = given.text();
+
+            if let Some(problem) = version_header_problem(&place) {
+                return Err(ManifestError::at(given.line, problem));
+            }
+
+            if text_of("version").trim().is_empty() {
+                return Err(ManifestError::at(
+                    given.line,
+                    "version_header is written from version:, and this file has none. Give the library's version, \
+                     like version: 1.0.0",
+                ));
+            }
+
+            if let Some(problem) = crate::versionfile::version_problem(&version) {
+                return Err(ManifestError::at(
+                    data.line_of("version").unwrap_or(given.line),
+                    problem,
+                ));
+            }
+
+            if crate::versionfile::prefix(&name).is_none() {
+                return Err(ManifestError::at(
+                    given.line,
+                    format!(
+                        "version_header makes C names from the library's name, and {name} starts with a digit, which \
+                         no C name can"
+                    ),
+                ));
+            }
+
+            let clean = paths::clean_posix(place.trim());
+
+            Some(FileEntry::new(&clean, &clean, given.line))
+        }
+    };
 
     let mut once = Vec::new();
 
@@ -2073,6 +2193,7 @@ fn read_library(
         headers,
         sources,
         version,
+        version_header,
         once,
         declared_include_dirs,
         defines,
@@ -2121,11 +2242,13 @@ fn warnings_of(manifest: &Manifest, data: &Mapping, running: Option<Platform>) -
         && declared.trim() != tagged
     {
         found.push(format!(
-            "version: says {}, and the @version tag of its first header says {tagged}. The tag is the one used: drop \
-             version: or make them the same",
+            "version: says {}, and the @version tag of its first header says {tagged}. version: is the one used: take \
+             the tag out, or make them the same",
             declared.trim()
         ));
     }
+
+    found.extend(version_file_warnings(manifest, data));
 
     if !KINDS.contains(&manifest.kind.as_str()) {
         found.push(format!(
@@ -2164,6 +2287,69 @@ fn warnings_of(manifest: &Manifest, data: &Mapping, running: Option<Platform>) -
         if !schema::is_top_level(key) {
             found.push(format!("{key} is no key libNIMA reads, so it was left out"));
         }
+    }
+
+    found
+}
+
+/// What a build of the library's repository without libNIMA, or an older libNIMA, would get wrong about the version file:
+/// a copy that is missing, or is not what libNIMA writes, and a libNIMA that does not read version_header.
+fn version_file_warnings(manifest: &Manifest, data: &Mapping) -> Vec<String> {
+    let mut found = Vec::new();
+    let (Some(entry), Some(made)) = (&manifest.version_header, manifest.version_file()) else {
+        return found;
+    };
+    let place = &entry.source;
+    let how = "libNIMA's editor writes it when it saves libnima.yml";
+
+    match fs::read(manifest.root.join(place)) {
+        Err(_) => found.push(format!(
+            "version_header {place} is not in the library yet, so it builds only when libNIMA installs it: {how}"
+        )),
+        Ok(have) if !crate::versionfile::same_text(&have, made.as_bytes()) => {
+            let have = String::from_utf8_lossy(&have);
+
+            found.push(
+                match crate::versionfile::numbers_in(&have, &manifest.name) {
+                    Some((major, minor, patch))
+                        if Some((major, minor, patch)) != version_tuple(&manifest.version) =>
+                    {
+                        format!(
+                            "version_header {place} says {major}.{minor}.{patch}, and version: says {}. An install \
+                             writes it from version:, and {how}",
+                            manifest.version
+                        )
+                    }
+                    _ => format!(
+                        "version_header {place} is not what libNIMA writes for {}. An install writes it from \
+                         version:, and {how}",
+                        manifest.version
+                    ),
+                },
+            );
+        }
+        Ok(_) => {}
+    }
+
+    // An older libNIMA leaves the file out, unless headers lists it too, and the library's own header then includes a
+    // file that is not there.
+    let listed = manifest
+        .headers
+        .iter()
+        .any(|header| header.source == *place);
+    let since = version_tuple(crate::versionfile::SINCE);
+    let asked = data
+        .given("requires")
+        .and_then(Node::as_map)
+        .and_then(|requires| requires.given("libnima"))
+        .and_then(|asked| version_tuple(&asked.text()));
+
+    if !listed && asked < since {
+        found.push(format!(
+            "version_header is read by libNIMA {since} and newer, and an older one leaves {place} out: give \
+             requires.libnima: {since}, or list {place} under headers too",
+            since = crate::versionfile::SINCE
+        ));
     }
 
     found
@@ -2273,10 +2459,12 @@ fn checked(
         )));
     }
 
+    // The version file is libNIMA's to write, so headers can list it before the repository has a copy.
     let missing: Vec<&FileEntry> = manifest
         .all_code_files()
         .into_iter()
         .chain(&manifest.once)
+        .filter(|entry| !manifest.is_version_file(&entry.source))
         .filter(|entry| !root.join(&entry.source).is_file())
         .collect();
 
@@ -2312,7 +2500,12 @@ fn checked(
     // option's, since two options may well bring a port.c each. One file listed twice,
     // by a wildcard and by name, is no clash. An extra's to can put it anywhere in the
     // library's folder, so the extras are in each.
-    let base: Vec<&FileEntry> = manifest.headers.iter().chain(&manifest.sources).collect();
+    let base: Vec<&FileEntry> = manifest
+        .headers
+        .iter()
+        .chain(&manifest.sources)
+        .chain(&manifest.version_header)
+        .collect();
     let mut groups = vec![base.clone()];
 
     for option in &manifest.options {
@@ -2624,7 +2817,7 @@ mod tests {
     }
 
     #[test]
-    fn a_version_that_differs_from_the_tag_is_said_and_the_tag_used() {
+    fn a_version_that_differs_from_the_tag_is_said_and_version_used() {
         let root = tempfile::tempdir().unwrap();
         let folder = library(
             root.path(),
@@ -2636,10 +2829,10 @@ mod tests {
 
         let manifest = load(&folder, Some(Platform::Stm32)).unwrap();
 
-        assert_eq!(manifest.version, "1.0.0");
+        assert_eq!(manifest.version, "2.0.0");
         assert!(
             manifest.warnings.iter().any(|warning| warning.contains(
-                "version: says 2.0.0, and the @version tag of its first header says 1.0.0"
+                "version: says 2.0.0, and the @version tag of its first header says 1.0.0. version: is the one used"
             )),
             "{:?}",
             manifest.warnings
@@ -2647,14 +2840,9 @@ mod tests {
     }
 
     #[test]
-    fn the_version_comes_from_the_first_header() {
+    fn the_version_comes_from_version_and_else_from_the_first_header() {
         let root = tempfile::tempdir().unwrap();
-        let folder = library(
-            root.path(),
-            "demo",
-            &format!("version: 9.9.9\n{ONE}"),
-            &["src/demo.c"],
-        );
+        let folder = library(root.path(), "demo", ONE, &["src/demo.c"]);
         fs::create_dir_all(folder.join("src")).unwrap();
 
         fs::write(folder.join("src/demo.h"), "/** @version 2.1.0 */\n").unwrap();
@@ -2663,10 +2851,218 @@ mod tests {
             "2.1.0"
         );
 
+        fs::write(
+            folder.join("libnima.yml"),
+            format!("name: demo\nplatform: stm32\nversion: 9.9.9\n{ONE}"),
+        )
+        .unwrap();
         fs::write(folder.join("src/demo.h"), "no tag\n").unwrap();
         assert_eq!(
             load(&folder, Some(Platform::Stm32)).unwrap().version,
             "9.9.9"
+        );
+    }
+
+    /// A library asking for a version file, with the copy in its repository that libNIMA writes, or `copy` there.
+    fn versioned(body: &str, copy: Option<&str>) -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let folder = library(root.path(), "demo", body, &["src/demo.h", "src/demo.c"]);
+        let made = crate::versionfile::text("demo", "demo_version.h", (1, 2, 3), "").unwrap();
+
+        if let Some(copy) = copy {
+            fs::write(
+                folder.join("src/demo_version.h"),
+                copy.replace("{made}", &made),
+            )
+            .unwrap();
+        }
+
+        (root, folder)
+    }
+
+    const VERSIONED: &str = "version: 1.2.3\nversion_header: src/demo_version.h\nrequires:\n  libnima: 1.0.0\nheaders:\n  \
+                             - src/demo.h\n  - src/demo_version.h\nsources:\n  - src/demo.c\n";
+
+    #[test]
+    fn the_version_file_is_written_from_version_and_installed_with_the_code() {
+        let (_root, folder) = versioned(VERSIONED, Some("{made}"));
+        let manifest = load(&folder, Some(Platform::Stm32)).unwrap();
+
+        assert!(manifest.warnings.is_empty(), "{:?}", manifest.warnings);
+        assert_eq!(
+            manifest
+                .code_files()
+                .iter()
+                .filter(|entry| entry.destination == "src/demo_version.h")
+                .count(),
+            1,
+            "listed under headers and as version_header, and installed once"
+        );
+
+        let entry = manifest.version_header.clone().unwrap();
+        let data = String::from_utf8(manifest.source_data(&entry).unwrap()).unwrap();
+
+        assert!(
+            data.contains("#define DEMO_VERSION_MAJOR      1\n"),
+            "{data}"
+        );
+        assert!(
+            data.contains("#define DEMO_VERSION_PATCH      3\n"),
+            "{data}"
+        );
+    }
+
+    #[test]
+    fn the_version_file_is_made_whatever_the_repository_copy_says() {
+        let (_root, folder) = versioned(VERSIONED, Some("#define DEMO_VERSION_MAJOR 0\n"));
+        let manifest = load(&folder, Some(Platform::Stm32)).unwrap();
+        let entry = manifest.version_header.clone().unwrap();
+
+        assert_eq!(
+            manifest.source_data(&entry).unwrap(),
+            manifest.version_file().unwrap().into_bytes()
+        );
+    }
+
+    #[test]
+    fn a_repository_copy_that_is_missing_or_old_is_said() {
+        let (_root, folder) = versioned(VERSIONED, None);
+        let manifest = load(&folder, Some(Platform::Stm32)).unwrap();
+
+        assert_eq!(
+            manifest.warnings,
+            [
+                "version_header src/demo_version.h is not in the library yet, so it builds only when libNIMA installs it: \
+              libNIMA's editor writes it when it saves libnima.yml"
+            ]
+        );
+
+        let old = crate::versionfile::text("demo", "demo_version.h", (1, 2, 0), "").unwrap();
+        fs::write(folder.join("src/demo_version.h"), old).unwrap();
+        let manifest = load(&folder, Some(Platform::Stm32)).unwrap();
+
+        assert_eq!(
+            manifest.warnings,
+            [
+                "version_header src/demo_version.h says 1.2.0, and version: says 1.2.3. An install writes it from \
+              version:, and libNIMA's editor writes it when it saves libnima.yml"
+            ]
+        );
+
+        fs::write(folder.join("src/demo_version.h"), "/* by hand */\n").unwrap();
+        let manifest = load(&folder, Some(Platform::Stm32)).unwrap();
+
+        assert!(
+            manifest.warnings[0].starts_with(
+                "version_header src/demo_version.h is not what libNIMA writes for 1.2.3"
+            ),
+            "{:?}",
+            manifest.warnings
+        );
+    }
+
+    #[test]
+    fn a_checkout_with_windows_line_endings_is_the_same_copy() {
+        let (_root, folder) = versioned(VERSIONED, Some("{made}"));
+        let made = fs::read_to_string(folder.join("src/demo_version.h")).unwrap();
+        fs::write(
+            folder.join("src/demo_version.h"),
+            made.replace('\n', "\r\n"),
+        )
+        .unwrap();
+
+        assert!(
+            load(&folder, Some(Platform::Stm32))
+                .unwrap()
+                .warnings
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_version_file_headers_do_not_list_needs_a_libnima_that_reads_version_header() {
+        let body = "version: 1.2.3\nversion_header: src/demo_version.h\nheaders:\n  - src/demo.h\nsources:\n  - src/demo.c\n";
+        let (_root, folder) = versioned(body, Some("{made}"));
+        let manifest = load(&folder, Some(Platform::Stm32)).unwrap();
+
+        assert_eq!(
+            manifest.warnings,
+            [format!(
+                "version_header is read by libNIMA {since} and newer, and an older one leaves src/demo_version.h out: \
+                 give requires.libnima: {since}, or list src/demo_version.h under headers too",
+                since = crate::versionfile::SINCE
+            )]
+        );
+        assert!(
+            manifest
+                .code_files()
+                .iter()
+                .any(|entry| entry.destination == "src/demo_version.h"),
+            "installed all the same"
+        );
+        assert_eq!(manifest.include_dirs(), ["src"]);
+    }
+
+    #[test]
+    fn a_version_file_needs_version_and_a_place_and_a_name_it_can_make_c_names_of() {
+        let refused = |body: &str| -> String {
+            let (_root, folder) = versioned(body, None);
+
+            load(&folder, Some(Platform::Stm32)).unwrap_err().message
+        };
+
+        let message = refused("version_header: src/demo_version.h\nheaders:\n  - src/demo.h\n");
+        assert!(
+            message.contains("version_header is written from version:, and this file has none"),
+            "{message}"
+        );
+
+        for (place, says) in [
+            ("src/demo_version.c", "the version file is a .h file"),
+            ("../demo_version.h", "a place outside the library"),
+            ("src/*.h", "Give one .h file in the library's folder"),
+            ("\"\"", "version_header names no file"),
+        ] {
+            let message = refused(&format!(
+                "version: 1.0.0\nversion_header: {place}\nheaders:\n  - src/demo.h\n"
+            ));
+            assert!(message.contains(says), "{place}: {message}");
+        }
+
+        let message = refused(
+            "version: 1.256.0\nversion_header: src/demo_version.h\nheaders:\n  - src/demo.h\n",
+        );
+        assert!(
+            message.contains("a minor and a patch up to 255"),
+            "{message}"
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let folder = library(
+            root.path(),
+            "74hc595",
+            "version: 1.0.0\nversion_header: src/x_version.h\nheaders:\n  - src/x.h\n",
+            &["src/x.h"],
+        );
+        let message = load(&folder, Some(Platform::Stm32)).unwrap_err().message;
+        assert!(message.contains("74hc595 starts with a digit"), "{message}");
+    }
+
+    #[test]
+    fn a_version_file_cannot_share_its_place_with_another_file() {
+        let body = "version: 1.0.0\nversion_header: src/demo.h\nheaders:\n  - src/demo_api.h\n  - from: src/other.h\n    to: src/demo.h\n";
+        let root = tempfile::tempdir().unwrap();
+        let folder = library(
+            root.path(),
+            "demo",
+            body,
+            &["src/demo_api.h", "src/other.h"],
+        );
+        let message = load(&folder, Some(Platform::Stm32)).unwrap_err().message;
+
+        assert!(
+            message.contains("two files that land at src/demo.h"),
+            "{message}"
         );
     }
 

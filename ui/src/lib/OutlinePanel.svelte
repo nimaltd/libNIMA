@@ -27,7 +27,7 @@
       {#if outline.version_from}
         <p class="muted small">from {outline.version_from}</p>
       {:else}
-        <p class="warn small">No version: give the first header a @version tag</p>
+        <p class="warn small">No version: give one, like version: 1.0.0</p>
       {/if}
       {#if outline.include}
         <p class="mono small include">#include "{outline.include}"</p>

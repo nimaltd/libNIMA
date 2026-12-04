@@ -20,6 +20,7 @@ use libnima_core::paths;
 use libnima_core::platform::{Platform, PlatformArgs};
 use libnima_core::scaffold;
 use libnima_core::schema::{self, Completions, Group, Help, Key};
+use libnima_core::versionfile;
 use libnima_core::ymledit::{self, Step};
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, State, WebviewWindow, WindowEvent};
@@ -248,9 +249,15 @@ fn help_in_library_file(text: String, line: usize, column: usize) -> Option<Help
     schema::help_at(&text, line, column)
 }
 
+/// Saves the library's file, and the version file it asks for, written from its version: the repository keeps a copy of it,
+/// so the library builds without libNIMA.
 #[tauri::command]
 fn save_library_file(path: String, text: String) -> Result<(), String> {
-    std::fs::write(&path, text).map_err(|error| format!("Could not save {path}: {error}"))
+    std::fs::write(&path, &text).map_err(|error| format!("Could not save {path}: {error}"))?;
+
+    versionfile::write_for(&folder_of(&path), &text)
+        .map(|_| ())
+        .map_err(|error| format!("Saved {path}, but not its version file. {error}"))
 }
 
 /// A new file for the library in a folder, from what is in it. The platform is the one for a folder that does not tell.

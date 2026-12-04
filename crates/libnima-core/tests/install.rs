@@ -2553,3 +2553,119 @@ fn a_dropped_file_whose_sections_hold_only_the_librarys_code_goes_unsaved() {
     assert!(!project.join("demo/src/demo_addon.c").exists());
     assert!(backups(&project.join("demo/src"), "demo_addon.c").is_empty());
 }
+
+// ----------------------------------------------------------------------------
+// The version file
+// ----------------------------------------------------------------------------
+
+const VERSIONED: &str = "version_header: inc/demo_version.h\nrequires:\n  libnima: 1.0.0\nheaders:\n  - inc/demo.h\n  - \
+                         inc/demo_version.h\nsources:\n  - src/demo.c\n";
+
+/// A library of this version asking for a version file, with this copy of it in its repository, or none.
+fn versioned(
+    root: &std::path::Path,
+    folder: &str,
+    version: &str,
+    copy: Option<&str>,
+) -> std::path::PathBuf {
+    let files: Vec<(&str, &str)> = copy
+        .map(|copy| ("inc/demo_version.h", copy))
+        .into_iter()
+        .collect();
+    let lib = library(
+        root,
+        folder,
+        &format!("version: {version}\n{VERSIONED}"),
+        &files,
+    );
+
+    // The folder's name is the library's in its libnima.yml, which says demo whatever folder it is in.
+    let text = fs::read_to_string(lib.join("libnima.yml")).unwrap();
+    fs::write(
+        lib.join("libnima.yml"),
+        text.replacen(&format!("name: {folder}"), "name: demo", 1),
+    )
+    .unwrap();
+
+    lib
+}
+
+fn version_file(major: u64, minor: u64, patch: u64) -> String {
+    libnima_core::versionfile::text("demo", "demo_version.h", (major, minor, patch), "").unwrap()
+}
+
+#[test]
+fn the_version_file_is_written_from_version_whatever_the_repository_copy_says() {
+    let root = tempfile::tempdir().unwrap();
+    let lib = versioned(
+        root.path(),
+        "demo",
+        "2.3.4",
+        Some("#define DEMO_VERSION_MAJOR 0\n"),
+    );
+    let project = stm32_project(root.path());
+
+    installed(&project, &lib, "demo");
+
+    assert_eq!(
+        fs::read_to_string(project.join("demo/inc/demo_version.h")).unwrap(),
+        version_file(2, 3, 4)
+    );
+    assert!(
+        strings(&record(&project)["demo"]["files"])
+            .contains(&"demo/inc/demo_version.h".to_string()),
+        "the library's, so an uninstall takes it out"
+    );
+}
+
+#[test]
+fn a_repository_with_no_copy_of_the_version_file_installs_all_the_same() {
+    let root = tempfile::tempdir().unwrap();
+    let lib = versioned(root.path(), "demo", "1.0.0", None);
+    let project = stm32_project(root.path());
+
+    installed(&project, &lib, "demo");
+
+    assert_eq!(
+        fs::read_to_string(project.join("demo/inc/demo_version.h")).unwrap(),
+        version_file(1, 0, 0)
+    );
+}
+
+#[test]
+fn an_update_writes_the_new_versions_file_and_saves_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let project = stm32_project(root.path());
+    let old = versioned(root.path(), "old", "1.0.0", None);
+    installed(&project, &old, "demo");
+
+    let new = versioned(root.path(), "new", "1.1.0", None);
+    let ui = installed(&project, &new, "demo");
+
+    assert_eq!(
+        fs::read_to_string(project.join("demo/inc/demo_version.h")).unwrap(),
+        version_file(1, 1, 0)
+    );
+    assert!(!ui.out().contains("Saved"), "{}", ui.out());
+    assert_eq!(record(&project)["demo"]["version"], "1.1.0");
+}
+
+#[test]
+fn a_folder_installed_in_place_gets_the_version_file_of_its_version() {
+    let root = tempfile::tempdir().unwrap();
+    let project = stm32_project(root.path());
+    let folder = versioned(&project, "demo", "3.0.1", Some(&version_file(2, 9, 0)));
+
+    let mut ui = Watched::default();
+    assert_eq!(
+        flow::run(&request(&project, &[&folder]), &mut ui),
+        0,
+        "{}",
+        ui.err()
+    );
+
+    assert_eq!(
+        fs::read_to_string(folder.join("inc/demo_version.h")).unwrap(),
+        version_file(3, 0, 1)
+    );
+}

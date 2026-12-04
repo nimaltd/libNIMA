@@ -98,6 +98,7 @@ pub const GROUPS: [Group; 10] = [
             "repository",
             "license",
             "version",
+            "version_header",
             "kind",
             "category",
             "provides",
@@ -355,8 +356,16 @@ pub static KEYS: &[Key] = &[
     Key {
         path: "version",
         label: "Version",
-        help: "Only when the first header has no @version tag, which is where it is read from otherwise.",
+        help: "The library's version, three numbers, written here only. Left out, the first header's @version tag is read.",
         example: "1.0.0",
+        ..BLANK
+    },
+    Key {
+        path: "version_header",
+        label: "Version header",
+        help: "A .h file libNIMA writes from the version, with NAME_VERSION_MAJOR, _MINOR, _PATCH, _STRING and \
+               NAME_VERSION. Keep it in the repository too: saving here writes it.",
+        example: "src/example_version.h",
         ..BLANK
     },
     Key {
@@ -479,7 +488,7 @@ pub static KEYS: &[Key] = &[
         path: "headers",
         shape: Shape::Files,
         label: "Headers",
-        help: "Its .h files. The first is the one to #include, and its @version is the library's.",
+        help: "Its .h files. The first is the one to #include.",
         example: "- src/example.h",
         ..BLANK
     },
@@ -1429,7 +1438,7 @@ pub fn files_for(path: &str, files: &[String]) -> Vec<String> {
     files
         .iter()
         .filter(|file| match last {
-            "headers" => is_header(file),
+            "headers" | "version_header" => is_header(file),
             "sources" => is_source(file),
             _ => !file.starts_with('.'),
         })
@@ -2018,6 +2027,11 @@ mod tests {
 
         if top != "headers" {
             whole.push_str("headers:\n  - src/example.h\n");
+        }
+
+        // The version file is written from version:, which it needs.
+        if top == "version_header" {
+            whole.push_str("version: 1.0.0\n");
         }
 
         whole.push_str(&text);

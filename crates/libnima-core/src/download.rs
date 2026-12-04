@@ -915,15 +915,23 @@ impl Client {
         self.manifest_of(&owner, &repo, &found, asked.as_deref())
     }
 
-    /// The version of a library on GitHub, without fetching the library: from the @version tag of its first header, or what
-    /// its file says when that has none. None when GitHub cannot say.
+    /// The version of a library on GitHub, without fetching the library: what its file says, or the @version tag of its
+    /// first header when the file says none. None when GitHub cannot say.
     pub fn newest_version(&mut self, source: &str) -> Option<String> {
         let (raw, name) = self.peek(source, None).ok()?;
         let text = String::from_utf8(raw).ok()?;
         let (text, _) = new_form(&name, &text).ok()?;
         let node = manifest::parse(&text).ok()?;
         let data = node.as_map()?;
-        let written = data.given("version").map(Node::text);
+
+        // One file fetched, not two.
+        if let Some(written) = data
+            .given("version")
+            .map(|version| version.text().trim().to_string())
+            .filter(|version| !version.is_empty())
+        {
+            return Some(written);
+        }
         let first = data
             .given("headers")
             .and_then(Node::as_list)
@@ -937,7 +945,7 @@ impl Client {
             })
             .filter(|path| !path.is_empty() && !is_pattern(path));
 
-        let in_header = first.and_then(|path| {
+        first.and_then(|path| {
             let (owner, repo, named_ref) = split_ref(source).ok()?;
             let asked = one_ref(source, named_ref, None).ok()?;
             let commit = self.resolve(&owner, &repo, asked.as_deref());
@@ -945,9 +953,7 @@ impl Client {
             let data = self.fetch_file(&owner, &repo, &reference, &path).ok()?;
 
             manifest::version_in(&String::from_utf8_lossy(&data))
-        });
-
-        in_header.or(written)
+        })
     }
 
     /// Download a library's manifest and the files it lists into a new folder, which the caller owns and removes.
@@ -1061,6 +1067,13 @@ impl Client {
             }
         };
 
+        // The version file, which libNIMA writes, so a repository that has no copy of it yet is fine.
+        let version_file = data
+            .given("version_header")
+            .map(|place| paths::clean_posix(place.text().trim()));
+        let is_version_file =
+            |entry: &str| version_file.as_deref() == Some(paths::clean_posix(entry).as_str());
+
         // Before a single one is fetched: each is written under root by its own path, so one that climbs out with ..
         // would land outside it.
         for entry in &entries {
@@ -1101,7 +1114,7 @@ impl Client {
                 Err(error) => {
                     // LICENSE.md or NOTICE, which most libraries do not have. No folder, and not worth a call to the
                     // API, which allows 60 an hour without a token.
-                    if named.is_empty() && optional(entry) {
+                    if (named.is_empty() && optional(entry)) || is_version_file(entry) {
                         continue;
                     }
 

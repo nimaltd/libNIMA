@@ -62,7 +62,15 @@
         "number",
         "boolean"
       ],
-      "description": "Only when the first header has no @version tag, which is where it is read from otherwise."
+      "description": "The library's version, three numbers, written here only. Left out, the first header's @version tag is read."
+    },
+    "version_header": {
+      "type": [
+        "string",
+        "number",
+        "boolean"
+      ],
+      "description": "A .h file libNIMA writes from the version, with NAME_VERSION_MAJOR, _MINOR, _PATCH, _STRING and NAME_VERSION. Keep it in the repository too: saving here writes it."
     },
     "kind": {
       "enum": [
@@ -258,7 +266,7 @@
           }
         ]
       },
-      "description": "Its .h files. The first is the one to #include, and its @version is the library's."
+      "description": "Its .h files. The first is the one to #include."
     },
     "sources": {
       "type": "array",

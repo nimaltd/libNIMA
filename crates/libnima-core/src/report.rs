@@ -99,7 +99,7 @@ pub fn detail(text: impl Into<String>) -> Line {
 pub fn banner(name: &str, version: &str, description: &str) -> Vec<Line> {
     let mut head = vec![span(name, Style::Title)];
 
-    // A library whose header carries no @version simply shows none.
+    // A library with no version, in its libnima.yml or its header, simply shows none.
     if !version.is_empty() {
         head.push(span(" ", Style::Plain));
         head.push(span(version, Style::Dim));

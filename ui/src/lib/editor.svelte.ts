@@ -75,6 +75,8 @@ export const editor = $state({
   fresh: false,
   /** It differs from what is on disk. */
   dirty: false,
+  /** Bumped by each save, for what is wrong with the file to be read again: a save writes the version file too. */
+  saved: 0,
   /** How it is shown. */
   mode: "form" as "form" | "text",
   /** The part of the form in front. */
@@ -307,6 +309,7 @@ export async function save(): Promise<boolean> {
     editor.converted = false;
     editor.fresh = false;
     editor.problem = "";
+    editor.saved += 1;
     return true;
   } catch (error) {
     editor.problem = String(error);

@@ -263,22 +263,22 @@ pub fn outline(folder: &Path, path: &Path, text: &str) -> Outline {
 
     if let Some(first) = &first_header {
         found.include = paths::leaf(first).to_string();
-
-        if let Some(version) = std::fs::read(folder.join(first))
-            .ok()
-            .and_then(|data| manifest::version_in(&String::from_utf8_lossy(&data)))
-        {
-            found.version = version;
-            found.version_from = format!("the @version tag in {first}");
-        }
     }
 
-    if found.version.is_empty() {
-        found.version = data.given("version").map(Node::text).unwrap_or_default();
+    found.version = data
+        .given("version")
+        .map(|version| version.text().trim().to_string())
+        .unwrap_or_default();
 
-        if !found.version.is_empty() {
-            found.version_from = "version in this file".to_string();
-        }
+    if !found.version.is_empty() {
+        found.version_from = "version in this file".to_string();
+    } else if let Some(first) = &first_header
+        && let Some(version) = std::fs::read(folder.join(first))
+            .ok()
+            .and_then(|data| manifest::version_in(&String::from_utf8_lossy(&data)))
+    {
+        found.version = version;
+        found.version_from = format!("the @version tag in {first}");
     }
 
     if let Some(steps) = data.given("run").and_then(Node::as_list) {

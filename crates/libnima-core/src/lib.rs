@@ -28,6 +28,7 @@ pub mod text;
 pub mod titles;
 pub mod updates;
 pub mod usercode;
+pub mod versionfile;
 pub mod yaml;
 pub mod ymledit;
 
