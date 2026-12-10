@@ -160,6 +160,37 @@ pub fn clean_posix(text: &str) -> String {
     }
 }
 
+/// A posix path as it is written, without asking the disk: no "." and no doubled "/", and each ".." taking out the folder
+/// before it, so ../a/./b/../c is ../a/c. A ".." with no folder before it stays, and so does a drive, D:. "." when nothing
+/// is left.
+pub fn normal(path: &str) -> String {
+    let rooted = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if parts
+                .last()
+                .is_some_and(|last| *last != ".." && !last.ends_with(':')) =>
+            {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+
+    let joined = parts.join("/");
+
+    if rooted {
+        format!("/{joined}")
+    } else if joined.is_empty() {
+        ".".to_string()
+    } else {
+        joined
+    }
+}
+
 /// The last part of a posix path.
 pub fn leaf(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
@@ -288,5 +319,17 @@ mod tests {
         assert_eq!(suffix("src/a.C"), ".c");
         assert_eq!(suffix("src/.hidden"), "");
         assert_eq!(suffix("src/a"), "");
+    }
+
+    #[test]
+    fn a_path_is_made_normal_as_it_is_written() {
+        assert_eq!(normal("../a/./b/../c"), "../a/c");
+        assert_eq!(normal("lib/../core-*"), "core-*");
+        assert_eq!(normal("./x//y/"), "x/y");
+        assert_eq!(normal("a/.."), ".");
+        assert_eq!(normal("../../x"), "../../x");
+        assert_eq!(normal("D:/w/lib/../core"), "D:/w/core");
+        assert_eq!(normal("D:/.."), "D:/..");
+        assert_eq!(normal("/w/lib/../core"), "/w/core");
     }
 }

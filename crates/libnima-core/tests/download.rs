@@ -1055,3 +1055,119 @@ fn half_a_library_leaves_nothing_behind() {
         }
     }
 }
+
+// ----------------------------------------------------------------------------
+// A library in a folder of a repository
+// ----------------------------------------------------------------------------
+
+/// A repository of several libraries, each in a folder of its own, that the server holds as someone/mono.
+fn mono(root: &Path) -> Github {
+    let folder = root.join("mono");
+
+    for name in ["core-a", "core-b"] {
+        put(
+            &folder.join(name),
+            &[
+                (
+                    "libnima.yml",
+                    "name: core\nplatform: stm32\nheaders:\n  - inc/*.h\n",
+                ),
+                ("inc/core.h", "/* h */\n"),
+                ("NOTICE", "notice\n"),
+            ],
+        );
+    }
+
+    put(
+        &folder,
+        &[
+            ("README.md", "several libraries\n"),
+            ("docs/libnima.txt", "not one\n"),
+        ],
+    );
+
+    Github::serving(&[("someone/mono", &folder)])
+}
+
+#[test]
+fn a_library_in_a_folder_of_a_repository_is_fetched_from_that_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let server = mono(root.path());
+    let mut client = server.client();
+
+    let got = fetched(&mut client, "someone/mono/core-a");
+
+    // It lands as it would from a repository of its own, the wildcard of its headers read below its folder.
+    assert!(got.join("libnima.yml").is_file());
+    assert!(got.join("inc/core.h").is_file());
+    assert!(got.join("NOTICE").is_file());
+    assert!(!got.join("README.md").exists());
+    assert!(
+        server
+            .seen()
+            .iter()
+            .all(|one| one.is_listing() || one.file().starts_with("core-a/")),
+        "{:?}",
+        server.seen()
+    );
+    assert_eq!(client.origin(&got)["source"], "someone/mono/core-a");
+
+    // A folder that holds no library says where it looked.
+    let error = refused(&mut client, "someone/mono/docs");
+    assert!(
+        error
+            .message
+            .contains("libnima.yml does not exist in someone/mono/docs"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn a_wildcard_finds_each_folder_that_holds_a_library() {
+    let root = tempfile::tempdir().unwrap();
+    let server = mono(root.path());
+    let mut client = server.client();
+
+    assert_eq!(
+        client.candidates("someone/mono/core-*").unwrap(),
+        ["someone/mono/core-a", "someone/mono/core-b"]
+    );
+    assert_eq!(
+        client.candidates("someone/mono/*-b@v1").unwrap(),
+        ["someone/mono/core-b@v1"]
+    );
+    assert!(client.candidates("someone/mono/none-*").unwrap().is_empty());
+
+    // Fetching one is done by its own folder: a wildcard there would be a guess.
+    let error = refused(&mut client, "someone/mono/core-*");
+    assert!(error.message.contains("wildcard"), "{}", error.message);
+}
+
+#[test]
+fn a_browser_address_of_a_folder_is_told_apart_from_its_ref() {
+    let root = tempfile::tempdir().unwrap();
+    let server = mono(root.path());
+    server
+        .holding()
+        .commits
+        .insert("main".to_string(), SHA[..40].to_string());
+    let mut client = server.client();
+
+    let got = fetched(
+        &mut client,
+        "https://github.com/someone/mono/tree/main/core-b",
+    );
+
+    assert!(got.join("inc/core.h").is_file());
+    assert_eq!(
+        serde_json::Value::Object(client.origin(&got)),
+        serde_json::json!({
+            "kind": "github",
+            "source": "someone/mono/core-b",
+            "ref": "main",
+            "commit": &SHA[..40],
+            "manifest": null,
+        })
+    );
+}

@@ -6,10 +6,12 @@
   import Welcome from "./Welcome.svelte";
   import {
     addLibrary,
+    addTicked,
     allChecked,
     check,
     installAll,
     installable,
+    isList,
     needsLine,
     openProject,
     platformLine,
@@ -109,7 +111,15 @@
   }
 
   function isOpen(item: Item): boolean {
-    return opened[item.id] ?? (item.looked !== null && (item.looked.options.length > 0 || item.looked.steps.length > 0));
+    return (
+      opened[item.id] ??
+      (item.looked !== null && (isList(item) || item.looked.options.length > 0 || item.looked.steps.length > 0))
+    );
+  }
+
+  /** Whether any library of a list is ticked to add. */
+  function anyTicked(item: Item): boolean {
+    return Object.values(item.ticked).some(Boolean);
   }
 
 </script>
@@ -171,7 +181,7 @@
                 {#if looked?.needs_token}
                   <button class="btn" onclick={() => ontoken(item)}>Give a token...</button>
                 {/if}
-                {#if looked?.mark === "check"}
+                {#if looked?.mark === "check" && !isList(item)}
                   <button class="btn" onclick={() => onfix(item)}>How to fix</button>
                 {:else if looked?.mark === "no"}
                   <button class="btn" onclick={() => onfix(item)}>Why</button>
@@ -198,32 +208,61 @@
                   {#if looked.description}
                     <p class="dlg-muted">{looked.description}</p>
                   {/if}
-                  {#if !looked.in_place}
-                    <label class="choice">
-                      <span>Folder</span>
-                      <input class="field mono" spellcheck="false" bind:value={item.folder} />
-                    </label>
+                  {#if isList(item)}
+                    {#each looked.listed as one (one.entry + one.given)}
+                      {#if one.why}
+                        <label class="dlg-check" title={one.why}>
+                          <input type="checkbox" disabled />
+                          <span class="dlg-muted">{one.entry}: {one.why}</span>
+                        </label>
+                      {:else}
+                        <label class="dlg-check" title={one.given}>
+                          <input type="checkbox" bind:checked={item.ticked[one.given]} />
+                          <span>
+                            <b>{one.name}</b>
+                            <span class="mono dlg-muted">{one.version}</span>{one.description ? `: ${one.description}` : ""}
+                          </span>
+                        </label>
+                      {/if}
+                    {/each}
+                    <div class="list-actions">
+                      <button
+                        class="btn primary"
+                        disabled={!anyTicked(item)}
+                        title="Puts each one ticked on the list, as a library of its own"
+                        onclick={() => addTicked(item.id)}
+                      >
+                        Add ticked
+                      </button>
+                    </div>
+                  {:else}
+                    {#if !looked.in_place}
+                      <label class="choice">
+                        <span>Folder</span>
+                        <input class="field mono" spellcheck="false" bind:value={item.folder} />
+                      </label>
+                    {/if}
+                    {#each looked.options as option (option.name)}
+                      <label class="dlg-check">
+                        <input type="checkbox" bind:checked={item.options[option.name]} />
+                        <span>
+                          <b>{option.name}</b>{option.description ? `: ${option.description}` : ""}
+                          {#if option.needs.length > 0}
+                            <span class="dlg-muted">(brings {option.needs.join(", ")})</span>
+                          {/if}
+                        </span>
+                      </label>
+                    {/each}
+                    {#each looked.steps as step (step.label)}
+                      <label class="dlg-check step">
+                        <input type="checkbox" bind:checked={item.steps[step.label]} />
+                        <span>
+                          <b>Run {step.label}</b>{step.description ? `: ${step.description}` : ""}
+                          <code class="mono">{step.command}</code>
+                        </span>
+                      </label>
+                    {/each}
                   {/if}
-                  {#each looked.options as option (option.name)}
-                    <label class="dlg-check">
-                      <input type="checkbox" bind:checked={item.options[option.name]} />
-                      <span>
-                        <b>{option.name}</b>{option.description ? `: ${option.description}` : ""}
-                        {#if option.needs.length > 0}
-                          <span class="dlg-muted">(brings {option.needs.join(", ")})</span>
-                        {/if}
-                      </span>
-                    </label>
-                  {/each}
-                  {#each looked.steps as step (step.label)}
-                    <label class="dlg-check step">
-                      <input type="checkbox" bind:checked={item.steps[step.label]} />
-                      <span>
-                        <b>Run {step.label}</b>{step.description ? `: ${step.description}` : ""}
-                        <code class="mono">{step.command}</code>
-                      </span>
-                    </label>
-                  {/each}
                 </div>
               {/if}
             </div>
@@ -451,5 +490,11 @@
     justify-content: flex-end;
     gap: 8px;
     padding: 8px 0 4px;
+  }
+
+  .list-actions {
+    display: flex;
+    gap: 8px;
+    padding-top: 4px;
   }
 </style>

@@ -35,8 +35,9 @@ use console::Terminal;
                   2  a mistake in the command line, or a run that was refused or failed: nothing of it was written"
 )]
 struct Args {
-    /// What to install: a name like "owner/example", a GitHub URL, a downloaded .zip, or a folder. Give several to install
-    /// them together, such as a library and the zip of one it needs.
+    /// What to install: a name like "owner/example", "owner/repo/folder" for one in a folder of a repository, a GitHub
+    /// URL, a downloaded .zip, or a folder. Give several to install them together, such as a library and the zip of one it
+    /// needs.
     library: Vec<String>,
 
     /// Branch, tag or commit to fetch for the libraries named here, the same as owner/name@ref. Default the repository's
@@ -56,6 +57,11 @@ struct Args {
     /// Leave this option out, or take it out of a library already installed.
     #[arg(long = "without", value_name = "OPTION")]
     without_options: Vec<String>,
+
+    /// Take this variant of a library that comes in several, one for each chip or board, without being asked. The project
+    /// keeps it for the next install.
+    #[arg(long = "variant", value_name = "VARIANT")]
+    variants: Vec<String>,
 
     /// Root of your project. Defaults to this folder.
     #[arg(long, value_name = "FOLDER")]
@@ -405,6 +411,7 @@ fn run(mut args: Args) -> u8 {
         folder: args.folder,
         with_options: args.with_options,
         without_options: args.without_options,
+        variants: args.variants,
         project: args.project,
         run_on: args.run,
         run_off: args.no_run,
@@ -453,6 +460,13 @@ mod tests {
     #[test]
     fn the_options_are_put_together_correctly() {
         Args::command().debug_assert();
+    }
+
+    #[test]
+    fn a_variant_is_read() {
+        let args = parse(&["a", "--variant", "nrf54l15"]);
+
+        assert_eq!(args.variants, ["nrf54l15"]);
     }
 
     #[test]

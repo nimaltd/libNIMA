@@ -310,6 +310,57 @@ fn a_file_that_cannot_be_read_is_no_with_the_reason() {
 }
 
 #[test]
+fn a_list_is_looked_at_as_the_libraries_it_names_for_the_picking() {
+    let root = tempfile::tempdir().unwrap();
+    let project = with_cmake(root.path());
+    let mono = several(
+        root.path(),
+        "description: Every library of the products\nrequires:\n  libnima: 1.6.0\nlibraries:\n  - ./core\n  - \
+         ./gone\n  - ./led\n",
+    );
+    let before = listing(&project);
+    let found = looked_at(&project, &mono);
+    let listed: Vec<(&str, &str, &str, bool)> = found
+        .listed
+        .iter()
+        .map(|one| {
+            (
+                one.name.as_str(),
+                one.version.as_str(),
+                one.description.as_str(),
+                one.why.is_empty(),
+            )
+        })
+        .collect();
+
+    assert_eq!(found.mark, Mark::Check, "{found:?}");
+    assert_eq!(found.description, "Every library of the products");
+    assert!(found.why.contains("lists 2 libraries"), "{}", found.why);
+    assert_eq!(
+        listed,
+        [
+            ("core", "1.0.0", "The core", true),
+            ("", "", "", false),
+            ("led", "1.0.0", "The LEDs", true)
+        ]
+    );
+    assert_eq!(found.listed[1].entry, "./gone");
+    assert!(
+        found.listed[0].given.ends_with("mono/core"),
+        "{}",
+        found.listed[0].given
+    );
+    assert_eq!(listing(&project), before, "looking wrote something");
+
+    // What it gives is what a run takes: the library itself.
+    let core = looked_at(&project, Path::new(&found.listed[0].given));
+
+    assert_ne!(core.mark, Mark::No, "{core:?}");
+    assert_eq!(core.name, "core");
+    assert!(core.listed.is_empty());
+}
+
+#[test]
 fn a_path_that_is_not_there_is_no_with_the_reason() {
     let root = tempfile::tempdir().unwrap();
     let project = with_cmake(root.path());

@@ -556,7 +556,10 @@ fn a_dependency_that_says_nothing_usable_is_refused() {
         "'osal@'",
         "osal@../x",
         "osal >= 1.2",
-        "a/b/c",
+        // a/b/c is the folder c of the repository a/b, so only one that climbs out of it is refused.
+        "a/b/../c",
+        "../c@v1",
+        "../core-*",
         "osal@v1 junk",
         "osal > 1.0.0",
         "osal >= one",
@@ -902,6 +905,7 @@ fn every_example_on_the_format_page_reads() {
                 ("src/port/x.h", ""),
                 ("src/example.c", ""),
                 ("src/port/spi.c", ""),
+                ("src/port/nrf54l15.c", ""),
                 ("src/example_lfs.h", ""),
                 ("src/example_lfs.c", ""),
                 (
@@ -936,4 +940,396 @@ fn every_example_on_the_format_page_reads() {
 
 fn read_as(folder: &Path, platform: Platform) -> Result<Manifest, String> {
     manifest::load(folder, Some(platform)).map_err(|error| error.message)
+}
+
+// ----------------------------------------------------------------------------
+// Variants: one of them goes in, for a chip or a board
+// ----------------------------------------------------------------------------
+
+/// A library in two variants, a and b, each with a source of its own beside what both have.
+const VARIANTS: &str = "variants:\n  a:\n    description: The first board\n    sources:\n      - src/a.c\n  b:\n    description: The second board\n    sources:\n      - src/b.c\n";
+const VARIANT_FILES: [(&str, &str); 2] = [("src/a.c", "/* a */\n"), ("src/b.c", "/* b */\n")];
+
+/// A body and its files read with one variant taken, or why that is refused.
+fn in_variant(body: &str, files: &[(&str, &str)], name: &str) -> Result<Manifest, String> {
+    let root = tempfile::tempdir().unwrap();
+    let lib = folder(root.path(), body, files);
+
+    manifest::load_variant(&lib, Some(Platform::Stm32), Some(name)).map_err(|error| error.message)
+}
+
+fn sources_of(entries: &[manifest::FileEntry]) -> Vec<&str> {
+    entries.iter().map(|entry| entry.source.as_str()).collect()
+}
+
+#[test]
+fn a_variant_adds_its_own_to_what_every_variant_has() {
+    let lib = in_variant(&format!("{CODE}{VARIANTS}"), &VARIANT_FILES, "b").unwrap();
+
+    assert_eq!(sources_of(&lib.sources), ["src/demo.c", "src/b.c"]);
+    assert_eq!(sources_of(&lib.headers), ["inc/demo.h"]);
+    assert_eq!(lib.variant.as_deref(), Some("b"));
+
+    let offered: Vec<(&str, &str)> = lib
+        .variants
+        .iter()
+        .map(|variant| (variant.name.as_str(), variant.description.as_str()))
+        .collect();
+
+    assert_eq!(
+        offered,
+        [("a", "The first board"), ("b", "The second board")]
+    );
+}
+
+#[test]
+fn a_list_is_added_to_and_a_mapping_key_by_key() {
+    let body = format!(
+        "{CODE}defines:\n  - EVERY\nrequires:\n  libraries:\n    - osal\nvariants:\n  a:\n    defines:\n      - ONLY_A\n    \
+         requires:\n      libraries:\n        - fsx\n"
+    );
+    let lib = in_variant(&body, &[], "a").unwrap();
+    let needed: Vec<&str> = lib
+        .requires
+        .libraries
+        .iter()
+        .map(|dependency| dependency.name.as_str())
+        .collect();
+
+    assert_eq!(lib.defines, ["EVERY", "ONLY_A"]);
+    assert_eq!(needed, ["osal", "fsx"]);
+}
+
+#[test]
+fn what_the_top_and_a_variant_both_give_otherwise_is_refused() {
+    // kind is on line 7 at the top, and on line 10 in the variant.
+    let message = in_variant(
+        &format!("{CODE}kind: driver\nvariants:\n  a:\n    kind: middleware\n"),
+        &[],
+        "a",
+    )
+    .unwrap_err();
+
+    assert!(message.contains("libnima.yml:10: "), "{message}");
+    assert!(message.contains("variants.a gives kind"), "{message}");
+    assert!(message.contains("on line 7"), "{message}");
+}
+
+#[test]
+fn what_the_library_is_stays_at_the_top() {
+    for line in [
+        "name: other",
+        "version: 2.0.0",
+        "repository: someone/other",
+        "version_header: src/other_version.h",
+    ] {
+        let key = line.split(':').next().unwrap();
+        let message = in_variant(
+            &format!("{CODE}version: 1.0.0\nvariants:\n  a:\n    {line}\n"),
+            &[],
+            "a",
+        )
+        .unwrap_err();
+
+        assert!(
+            message.contains(&format!("variants.a gives {key}, which only the top")),
+            "{message}"
+        );
+    }
+
+    let message = in_variant(
+        &format!("{CODE}variants:\n  a:\n    requires:\n      libnima: 1.6.0\n"),
+        &[],
+        "a",
+    )
+    .unwrap_err();
+
+    assert!(
+        message.contains("variants.a gives requires.libnima, which only the top"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_variant_the_library_does_not_have_is_refused() {
+    let message = in_variant(&format!("{CODE}{VARIANTS}"), &VARIANT_FILES, "c").unwrap_err();
+
+    assert!(
+        message.contains("It has no variant called c. It has a, b."),
+        "{message}"
+    );
+
+    let message = in_variant(CODE, &[], "a").unwrap_err();
+
+    assert!(message.contains("It has no variants"), "{message}");
+}
+
+#[test]
+fn read_with_none_taken_every_variant_is_checked() {
+    let lib = loaded(&format!("{CODE}{VARIANTS}"), &VARIANT_FILES);
+
+    assert_eq!(lib.variant, None);
+    assert_eq!(lib.variants.len(), 2);
+
+    // b's own file is missing: a check of the whole file says so, naming the variant, and a still goes in.
+    let message = refused(&format!("{CODE}{VARIANTS}"), &VARIANT_FILES[..1]);
+
+    assert!(
+        message.contains("variant b: ") && message.contains("src/b.c"),
+        "{message}"
+    );
+    assert!(in_variant(&format!("{CODE}{VARIANTS}"), &VARIANT_FILES[..1], "a").is_ok());
+
+    let root = tempfile::tempdir().unwrap();
+    let lib = folder(
+        root.path(),
+        &format!("{CODE}{VARIANTS}"),
+        &VARIANT_FILES[..1],
+    );
+    let (_, problems) = check::lint(&lib).unwrap();
+
+    assert!(
+        problems
+            .iter()
+            .any(|problem| !problem.warning && problem.message.contains("variant b: ")),
+        "{problems:#?}"
+    );
+}
+
+#[test]
+fn a_variant_is_named_as_an_option_is_and_holds_a_mapping() {
+    let message = refused(
+        &format!("{CODE}variants:\n  Board-A:\n    sources: [src/a.c]\n"),
+        &VARIANT_FILES,
+    );
+
+    assert!(message.contains("typed after --variant"), "{message}");
+
+    let message = refused(&format!("{CODE}variants:\n  a: The first board\n"), &[]);
+
+    assert!(message.contains("variants.a should hold"), "{message}");
+
+    let message = refused(&format!("{CODE}variants:\n  - a\n"), &[]);
+
+    assert!(message.contains("variants should name"), "{message}");
+}
+
+#[test]
+fn a_file_with_variants_asks_for_the_libnima_that_reads_them() {
+    let lib = loaded(&format!("{CODE}{VARIANTS}"), &VARIANT_FILES);
+
+    assert!(
+        lib.warnings
+            .iter()
+            .any(|warning| warning.contains("give requires.libnima: 1.6.0")),
+        "{:?}",
+        lib.warnings
+    );
+
+    let lib = loaded(
+        &format!("requires:\n  libnima: 1.6.0\n{CODE}{VARIANTS}"),
+        &VARIANT_FILES,
+    );
+
+    assert!(
+        !lib.warnings
+            .iter()
+            .any(|warning| warning.contains("requires.libnima")),
+        "{:?}",
+        lib.warnings
+    );
+}
+
+// ----------------------------------------------------------------------------
+// A list of libraries: the libnima.yml at the top of a repository of several
+// ----------------------------------------------------------------------------
+
+/// A libnima.yml's text read as a list: None for a library's, or why it is refused.
+fn as_list(text: &str) -> Result<Option<manifest::LibraryList>, String> {
+    let node = manifest::parse(text).map_err(|error| error.message)?;
+
+    manifest::library_list(node.as_map().unwrap()).map_err(|error| error.message)
+}
+
+#[test]
+fn a_file_with_libraries_at_its_top_is_a_list_and_one_without_is_a_library() {
+    let found = as_list(
+        "description: The libraries of the products\nrequires:\n  libnima: 1.6.0\nlibraries:\n  - ./core\n  - ./addon-*\n  \
+         - someone/other\n  - someone/mono/led@v2\n  - https://github.com/someone/thing\n",
+    )
+    .unwrap()
+    .unwrap();
+    let entries: Vec<(&str, usize)> = found
+        .entries
+        .iter()
+        .map(|entry| (entry.entry.as_str(), entry.line))
+        .collect();
+
+    assert_eq!(found.description, "The libraries of the products");
+    assert_eq!(
+        entries,
+        [
+            ("./core", 5),
+            ("./addon-*", 6),
+            ("someone/other", 7),
+            ("someone/mono/led@v2", 8),
+            ("https://github.com/someone/thing", 9)
+        ]
+    );
+    assert_eq!(found.entries[0].folder(), Some("core"));
+    assert_eq!(found.entries[1].folder(), Some("addon-*"));
+    assert_eq!(found.entries[2].folder(), None);
+    assert!(found.warnings.is_empty(), "{:?}", found.warnings);
+
+    assert_eq!(
+        as_list(&format!("name: demo\nplatform: stm32\n{CODE}")).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn a_list_gives_nothing_a_library_gives() {
+    for (line, key) in [
+        ("name: all", "name"),
+        ("platform: zephyr", "platform"),
+        ("headers:\n  - inc/a.h", "headers"),
+    ] {
+        let message = as_list(&format!("libraries:\n  - ./core\n{line}\n")).unwrap_err();
+
+        assert!(
+            message.contains(&format!("{key} is a key of a library's")),
+            "{message}"
+        );
+    }
+
+    let message =
+        as_list("requires:\n  libnima: 1.6.0\n  libraries:\n    - osal\nlibraries:\n  - ./core\n")
+            .unwrap_err();
+
+    assert!(
+        message.contains("requires of a list gives libnima alone"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_list_names_its_own_folders_with_a_dot_and_other_repositories_by_owner() {
+    for (entry, says) in [
+        ("core", "Write ./core for the folder core beside this file"),
+        ("../core", "is not one"),
+        ("/libs/core", "is not one"),
+        ("C:/libs/core", "is not one"),
+        ("~/core", "is not one"),
+        ("./a\\\\b", "is not one"),
+        ("./a/../b", "is not one"),
+        ("./", "the folder this file is in"),
+        ("./core@v1", "is not one"),
+        (
+            "someone/repo/*",
+            "A wildcard picks folders of this list's own",
+        ),
+        ("https://gitlab.com/someone/repo", "not on GitHub"),
+    ] {
+        let message = as_list(&format!("libraries:\n  - \"{entry}\"\n")).unwrap_err();
+
+        assert!(message.contains(says), "{entry}: {message}");
+    }
+
+    for text in [
+        "libraries:\n",
+        "libraries: ./core\n",
+        "libraries: []\n",
+        "libraries:\n  - source: ./core\n",
+    ] {
+        let message = as_list(text).unwrap_err();
+
+        assert!(message.contains("libraries "), "{text}: {message}");
+    }
+}
+
+#[test]
+fn a_list_asks_for_the_libnima_that_reads_it_and_names_each_library_once() {
+    let found = as_list("libraries:\n  - ./core\n  - ./led\n  - ./core\n")
+        .unwrap()
+        .unwrap();
+    let warnings: Vec<(usize, &str)> = found
+        .warnings
+        .iter()
+        .map(|(line, message)| (*line, message.as_str()))
+        .collect();
+
+    assert_eq!(
+        warnings,
+        [
+            (
+                1,
+                "libraries is read by libNIMA 1.6.0 and newer, and an older one reads this file as a broken \
+                 library: give requires.libnima: 1.6.0, so that one says to update instead"
+            ),
+            (4, "libraries names ./core twice")
+        ]
+    );
+}
+
+#[test]
+fn a_list_read_as_a_library_says_what_it_is() {
+    let root = tempfile::tempdir().unwrap();
+    write(root.path().join("libnima.yml"), "libraries:\n  - ./core\n");
+
+    let message = read(root.path()).unwrap_err().message;
+
+    assert!(
+        message.contains("is a list of libraries, and no library itself"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_list_is_linted_against_the_folders_beside_it() {
+    let root = tempfile::tempdir().unwrap();
+    let mono = several(
+        root.path(),
+        "requires:\n  libnima: 1.6.0\nlibraries:\n  - ./core\n  - ./led\n  - ./led\n  - ./gone\n  - ./docs\n  - \
+         ./x-*\n  - ./inner\n  - someone/other\n",
+    );
+    put(&mono.join("docs"), &[("readme.md", "# docs\n")]);
+    write(mono.join("inner/libnima.yml"), "libraries:\n  - ./deeper\n");
+
+    let (_, problems) = check::lint(&mono).unwrap();
+    let found: Vec<(Option<usize>, bool, &str)> = problems
+        .iter()
+        .map(|problem| (problem.line, problem.warning, problem.message.as_str()))
+        .collect();
+
+    assert_eq!(
+        found,
+        [
+            (Some(6), true, "libraries names ./led twice"),
+            (
+                Some(7),
+                false,
+                "libraries has ./gone, and there is no folder gone beside this file."
+            ),
+            (
+                Some(8),
+                false,
+                "libraries has ./docs, and docs holds no libnima.yml, so it is no library."
+            ),
+            (
+                Some(9),
+                true,
+                "libraries has ./x-*, and no folder it matches holds a libnima.yml"
+            ),
+            (
+                Some(10),
+                false,
+                "libraries has ./inner, and inner is a list itself. A list names libraries: name the ones in it here."
+            ),
+            (
+                Some(3),
+                true,
+                "addon holds a libnima.yml and the list does not name it: add ./addon, or leave it out on purpose"
+            ),
+        ]
+    );
 }

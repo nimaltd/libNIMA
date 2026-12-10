@@ -2,7 +2,8 @@
 
 `libnima.yml` stands at the root of a library's repository and says what the library is and what goes where when it is
 installed. Any library can have one, whoever wrote it, and the one file serves every platform: each reads its own section
-and leaves the others' alone.
+and leaves the others' alone. At the top of a repository of several libraries, it can [list them](#a-list-of-libraries)
+instead.
 
 `libnima --lint` checks the file in a folder with no project, and the window's second tab does the same as you type. Each
 problem names its line.
@@ -52,6 +53,9 @@ requires:
     - owner/lib                    # anyone else's, as owner/name
     - owner/lib@v1.2.0             # a tag, branch or commit to fetch a missing one from: it sets no minimum
     - owner/lib@v1.2.0 >= 1.2.0    # the same, with the oldest that will do
+    - owner/repo/lib               # a folder of a repository that holds several libraries
+    - source: ../hal-*             # a folder beside this one; * and ? take any of several
+      name: hal                    # which then needs its name
     - source: owner/other@v2.9.3   # where it comes from, owner/name or owner/name@ref
       manifest: manifests/other.yml  # for a repository with no libnima.yml: the one this library carries for it
       minimum: 2.9.0               # the oldest version that will do
@@ -83,6 +87,12 @@ options:                           # parts the user chooses at install
       - src/example_lfs.h
     sources:
       - src/example_lfs.c
+
+variants:                          # versions for each chip or board, one of which goes in
+  nrf54l15:                        # the name typed after --variant
+    description: nRF54L15, on the board gtec_ble  # the question shows it
+    sources:                       # added to the top's: a variant gives any key of the top
+      - src/port/nrf54l15.c        # but name, version, version_header and repository
 
 once:                              # the project's own files: made when missing,
   - VERSION                        # then the user's, never replaced or removed
@@ -177,6 +187,35 @@ A library another one needs is matched by its name, or by the repository it come
 installed or given on the same command line, and the repository is fetched only when neither is there. A ref, `@v1.2.0`, is
 where a missing one is fetched from, and sets no minimum: give `>= 1.2.0`, or `minimum:`, for that.
 
+A repository can hold several libraries, each in a folder of its own. `owner/repo/core` is the one in `core`, and a library
+from that folder meets it. One in the same repository names it from its own folder, `../core`: from the disk beside its own
+folder when it was installed from a folder, or from its repository at the commit it was fetched at, when it came from GitHub.
+Such a path cannot climb out of the repository, and takes no `@ref`.
+
+A folder's name can hold `*` and `?`, so that any of several libraries will do. A core library made once for each
+microcontroller, in `core-nrf54l15` and `core-stm32h7`, is needed as:
+
+```yaml
+requires:
+  libnima: 1.6.0
+  libraries:
+    - source: ../core-*
+      name: core
+      minimum: 1.0.0
+```
+
+A library in the project, or on the same command line, named `core` or from a folder `core-*` matches, meets it. When none
+is there, the folders it matches that hold a `libnima.yml` are found, on disk or in GitHub's list of the repository's files.
+The only one goes in. Of several, the run asks which, and with nobody to ask it stops and names them, since one taken at random
+could be for another board: give the one for this project on the same command line. One in the project that is too old is
+updated from the folder it came from, with no question: that folder, or else the only one of the same name, as when it came
+from another copy of the repository. With a wildcard in the last folder's name, `name` is needed, as the library's name
+cannot be told from it. One core library with a [variant](#variants) for each microcontroller needs none of this: it is
+one folder, `../core`, and the project picks the variant.
+
+libNIMA reads a folder in a requirement from 1.6.0, and an older one refuses the line, so give `requires.libnima: 1.6.0`.
+`--lint` says when it is not given.
+
 ### requires.libnima
 
 The oldest libNIMA that reads the file correctly. It is checked before anything else in the file is read, so when a file
@@ -245,6 +284,69 @@ folder, as it is written, with no shell. It finds where things are in its enviro
 The same are there under `INSTALLER_`, for a program written for the Python installers. A step that ran before is not run again by an
 update, unless it changed or `--run` asks, and that holds when its `unless` file is gone too: `--yes` does not make a second
 key.
+
+### variants
+
+A library made for several chips or boards, whose code is mostly the same, gives what each has of its own in a variant, and
+one variant goes in:
+
+```yaml
+variants:
+  nrf54l15:
+    description: nRF54L15, on the board gtec_ble
+    sources:
+      - src/port/nrf54l15.c
+    extras:
+      - root: boards/gtec_ble
+  nrf52840:
+    description: nRF52840 DK
+    sources:
+      - src/port/nrf52840.c
+```
+
+A variant gives what the top of the file gives, but `name`, `version`, `version_header`, `repository` and `requires.libnima`,
+which are the library's whichever variant goes in. What it gives is added to the top's: a list to the list, as `sources` or a
+platform's `conf` lines, and a mapping key by key. Anything else both give is refused, since which of the two is meant cannot
+be told, and so is a list under titles in one and plain in the other: write both the same way.
+
+The first install asks which variant, and the project's record keeps the answer, so an update takes the same one with no
+question. `--variant nrf52840` takes one without asking, or changes the one a project has: the other's files go. The only
+variant goes in with nothing asked. Of several, with nobody to ask, the run stops and names them, since one taken at random
+could be for another chip. A library that comes in because another needs it is asked about the same way, and the one that
+needs it names it with no variant: it needs the same library whichever goes in.
+
+libNIMA reads variants from 1.6.0. An older one leaves the key out and installs the library with none of a variant's parts, so
+give `requires.libnima: 1.6.0`. `--lint` checks the file with each variant, and says when that is not given.
+
+## A list of libraries
+
+A repository of several libraries, each in a folder of its own, can name them in a `libnima.yml` at its top. That file gives
+`libraries` and none of a library's keys, which is how libNIMA tells it apart:
+
+```yaml
+description: The libraries of the BLE products
+requires:
+  libnima: 1.6.0
+libraries:
+  - ./core            # the folder core beside this file
+  - ./addon-*         # every folder these match that holds a libnima.yml
+  - someone/other     # another repository on GitHub, or a folder of one, owner/repo/folder
+```
+
+`libnima owner/repo`, or the repository's folder on this computer, then lists them with their versions and asks which to
+install: a number, several as `1,3`, a name, a wildcard, or `*` for all. Each one picked goes in as if it had been named: a
+folder on disk by its path, and a folder of the repository as `owner/repo/folder` at the list's ref, so that all of them come
+from the same commit. The record keeps that for each, for its updates, and what each needs comes in with it as always. With
+nobody to ask, the run stops and names them: name the ones to install instead, as `libnima owner/repo/core`. The window
+offers them to tick, and **Add ticked** puts each one on the list to install, as a library of its own.
+
+A folder of the list's own is `./` and a path below the list's folder, with no `..` and no `@ref`, as it comes from the list's
+ref. Another repository is named with its owner, and may take a ref, `someone/other@v2`, but no wildcard. A word alone is
+refused, since it could mean either. A list in a zip is refused as well: unpack it and give its folder.
+
+`--lint` checks a list against the folders beside it. A folder it names that is not there, or holds no `libnima.yml`, is an
+error. A wildcard that matches none, a line given twice, and a library beside it that the list does not name are warnings.
+libNIMA reads a list from 1.6.0, and an older one reads the file as a broken library, so give `requires.libnima: 1.6.0`.
 
 ## Titles and notes
 

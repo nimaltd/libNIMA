@@ -298,7 +298,6 @@ fn a_path_that_does_not_exist_is_not_sent_to_github() {
     for given in [
         "D:/Downloads/no-such-library-9f3.zip",
         "./no-such-library-9f3",
-        "Libs/no-such/library-9f3",
         "C:\\no-such-folder-9f3\\demo",
     ] {
         let root = tempfile::tempdir().unwrap();
@@ -319,10 +318,34 @@ fn a_path_that_does_not_exist_is_not_sent_to_github() {
 }
 
 #[test]
+fn a_folder_that_is_not_here_is_a_folder_of_a_repository_and_said_to_be_neither() {
+    // owner/name/folder names a library in a folder of a repository, so a/b/c that is not on disk is asked of GitHub.
+    let root = tempfile::tempdir().unwrap();
+    let project = stm32_project(root.path());
+    let (client, server) = github(&[]);
+    let asked = Request {
+        libraries: vec!["Libs/no-such/library-9f3".to_string()],
+        project: Some(project),
+        ..Request::default()
+    };
+
+    let (code, ui) = run(client, &asked);
+
+    assert_eq!(code, 2);
+    assert_eq!(server.repos_asked(), ["Libs/no-such"]);
+    assert!(
+        ui.err()
+            .contains("Nor is there a folder Libs/no-such/library-9f3 here."),
+        "{}",
+        ui.err()
+    );
+}
+
+#[test]
 fn a_mistyped_path_is_told_from_a_library_name() {
     assert!(flow::looks_like_path("D:/x.zip"));
     assert!(flow::looks_like_path("./x"));
-    assert!(flow::looks_like_path("a/b/c"));
+    assert!(!flow::looks_like_path("a/b/c"));
     assert!(flow::looks_like_path("C:\\x"));
     assert!(flow::looks_like_path("x.ZIP"));
     assert!(flow::looks_like_path("~/x"));
@@ -1203,6 +1226,721 @@ fn an_install_below_what_an_installed_library_needs_is_refused() {
             .contains("liba 1.0.0 is in this project, and liba 0.9.0 goes in over it"),
         "{}",
         ui.out()
+    );
+}
+
+// ----------------------------------------------------------------------------
+// A library needs one in a folder beside it
+// ----------------------------------------------------------------------------
+
+/// A library called `name` in `folder`, as a repository of several libraries holds each in a folder of its own.
+fn in_folder(folder: &Path, name: &str, more: &str) -> PathBuf {
+    put(folder, &[(&format!("inc/{name}.h"), "/* header */\n")]);
+    write(
+        folder.join("libnima.yml"),
+        &format!(
+            "name: {name}\nplatform: stm32\nversion: 1.0.0\nheaders:\n  - inc/{name}.h\n{more}"
+        ),
+    );
+
+    folder.to_path_buf()
+}
+
+/// An add-on in mono/addon that needs a core in the folder beside it, any of core-*.
+fn needs_a_core(mono: &Path) -> PathBuf {
+    in_folder(
+        &mono.join("addon"),
+        "addon",
+        &needing(&["- source: ../core-*\n      name: core\n      minimum: 1.0.0"]),
+    )
+}
+
+/// The version the library in `folder` says it is, changed, as a pull of its repository changes it.
+fn at_version(folder: &Path, version: &str) {
+    let manifest = folder.join("libnima.yml");
+    let text = read(&manifest);
+    let old = text
+        .lines()
+        .find(|line| line.starts_with("version: "))
+        .unwrap()
+        .to_string();
+
+    write(
+        &manifest,
+        &text.replace(&old, &format!("version: {version}")),
+    );
+}
+
+#[test]
+fn a_folder_a_wildcard_finds_beside_a_library_goes_in_first() {
+    let root = tempfile::tempdir().unwrap();
+    let project = stm32_project(root.path());
+    let mono = root.path().join("mono");
+    in_folder(&mono.join("core-nrf"), "core", "");
+    in_folder(&mono.join("docs"), "docs", "");
+    let addon = needs_a_core(&mono);
+
+    let (code, ui) = run(offline(), &request(&project, &[&addon]));
+
+    assert_eq!(code, 0, "{}\n{}", ui.out(), ui.err());
+    assert!(
+        ui.out().contains("addon needs core >= 1.0.0. Reading "),
+        "{}",
+        ui.out()
+    );
+    assert!(
+        record(&project)["core"]["origin"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("mono/core-nrf"),
+        "{:?}",
+        record(&project)["core"]
+    );
+    assert_eq!(needs_of(&project, "addon"), ["core"]);
+    assert!(
+        position(&ui.out(), "#include \"core.h\"") < position(&ui.out(), "#include \"addon.h\"")
+    );
+}
+
+#[test]
+fn of_several_folders_a_wildcard_finds_the_one_to_take_is_asked() {
+    let root = tempfile::tempdir().unwrap();
+    let mono = root.path().join("mono");
+    in_folder(&mono.join("core-nrf"), "core", "");
+    in_folder(&mono.join("core-stm"), "core", "");
+    let addon = needs_a_core(&mono);
+
+    // Nobody to ask: both are named, and nothing is taken at random.
+    let project = stm32_project(&root.path().join("first"));
+    let (code, ui) = run(offline(), &request(&project, &[&addon]));
+
+    assert_eq!(code, 2, "{}", ui.out());
+    assert!(ui.err().contains("finds 2:"), "{}", ui.err());
+    assert!(
+        ui.err().contains("core-nrf") && ui.err().contains("core-stm"),
+        "{}",
+        ui.err()
+    );
+    assert!(!project.join("addon").exists());
+
+    // The one picked goes in.
+    let project = stm32_project(&root.path().join("second"));
+    let mut ui = Watched::answering(&["2"]);
+    let code = flow::run_with(offline(), &request(&project, &[&addon]), &mut ui);
+
+    assert_eq!(code, 0, "{}\n{}", ui.out(), ui.err());
+    assert!(
+        record(&project)["core"]["origin"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("mono/core-stm")
+    );
+}
+
+#[test]
+fn a_library_in_the_project_meets_a_folder_requirement_by_its_name() {
+    let root = tempfile::tempdir().unwrap();
+    let project = stm32_project(root.path());
+    let mono = root.path().join("mono");
+    let core = in_folder(&mono.join("core-nrf"), "core", "");
+    let addon = needs_a_core(&mono);
+
+    installed(&project, &core, "core");
+
+    let (code, ui) = run(offline(), &request(&project, &[&addon]));
+
+    assert_eq!(code, 0, "{}\n{}", ui.out(), ui.err());
+    assert!(
+        ui.out()
+            .contains("addon needs core >= 1.0.0. core 1.0.0 is already in this project, kept."),
+        "{}",
+        ui.out()
+    );
+    assert!(!ui.out().contains("core-nrf ..."), "{}", ui.out());
+}
+
+#[test]
+fn a_folder_beside_a_library_from_github_comes_from_the_same_commit() {
+    let root = tempfile::tempdir().unwrap();
+    let project = stm32_project(root.path());
+    let mono = root.path().join("mono");
+    in_folder(&mono.join("core-nrf"), "core", "");
+    needs_a_core(&mono);
+    let (client, server) = github(&[("someone/mono", &mono)]);
+    let commit = "a".repeat(40);
+    server
+        .holding()
+        .commits
+        .insert("HEAD".to_string(), commit.clone());
+    let asked = Request {
+        libraries: vec!["someone/mono/addon".to_string()],
+        project: Some(project.clone()),
+        ..Request::default()
+    };
+
+    let (code, ui) = run(client, &asked);
+
+    assert_eq!(code, 0, "{}\n{}", ui.out(), ui.err());
+    assert!(
+        ui.out()
+            .contains("addon needs core >= 1.0.0. Fetching someone/mono/core-nrf@aaaaaaa ..."),
+        "{}",
+        ui.out()
+    );
+    assert!(
+        server.seen().iter().all(|seen| seen.reference() == commit),
+        "{:?}",
+        server.seen()
+    );
+    assert_eq!(
+        record(&project)["core"]["origin"]["source"],
+        "someone/mono/core-nrf"
+    );
+    assert_eq!(
+        record(&project)["addon"]["origin"]["source"],
+        "someone/mono/addon"
+    );
+    assert_eq!(needs_of(&project, "addon"), ["core"]);
+}
+
+#[test]
+fn a_library_too_old_comes_again_from_the_folder_it_came_from() {
+    let root = tempfile::tempdir().unwrap();
+    let project = stm32_project(root.path());
+    let mono = root.path().join("mono");
+    in_folder(&mono.join("core-nrf"), "core", "");
+    let stm = in_folder(&mono.join("core-stm"), "core", "");
+    let addon = needs_a_core(&mono);
+
+    // core 0.9.0 went in from core-stm, which has moved on to the 1.0.0 the add-on needs.
+    at_version(&stm, "0.9.0");
+    installed(&project, &stm, "core");
+    at_version(&stm, "1.0.0");
+
+    // Nobody to ask, and nothing to: the folder the core in the project came from, never another board's.
+    let (code, ui) = run(offline(), &request(&project, &[&addon]));
+
+    assert_eq!(code, 0, "{}\n{}", ui.out(), ui.err());
+    assert!(
+        ui.out()
+            .contains("where the core in this project came from, is taken."),
+        "{}",
+        ui.out()
+    );
+    assert_eq!(record(&project)["core"]["version"], "1.0.0");
+    assert!(
+        record(&project)["core"]["origin"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("mono/core-stm"),
+        "{:?}",
+        record(&project)["core"]
+    );
+}
+
+#[test]
+fn a_library_too_old_from_another_copy_comes_from_the_folder_of_its_name() {
+    let root = tempfile::tempdir().unwrap();
+    let mono = root.path().join("mono");
+    in_folder(&mono.join("core-nrf"), "core", "");
+    in_folder(&mono.join("core-stm"), "core", "");
+    let addon = needs_a_core(&mono);
+
+    // core 0.9.0 from another copy of the repository: the folder of the same name.
+    let project = stm32_project(&root.path().join("first"));
+    let copy = in_folder(&root.path().join("copy").join("core-stm"), "core", "");
+    at_version(&copy, "0.9.0");
+    installed(&project, &copy, "core");
+
+    let (code, ui) = run(offline(), &request(&project, &[&addon]));
+
+    assert_eq!(code, 0, "{}\n{}", ui.out(), ui.err());
+    assert_eq!(record(&project)["core"]["version"], "1.0.0");
+    assert!(
+        record(&project)["core"]["origin"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("mono/core-stm"),
+        "{:?}",
+        record(&project)["core"]
+    );
+
+    // From a folder of a name none of them has, which one cannot be told: asked, and with nobody to ask, refused.
+    let project = stm32_project(&root.path().join("second"));
+    let other = in_folder(&root.path().join("copy").join("core-esp"), "core", "");
+    at_version(&other, "0.9.0");
+    installed(&project, &other, "core");
+
+    let (code, ui) = run(offline(), &request(&project, &[&addon]));
+
+    assert_eq!(code, 2, "{}", ui.out());
+    assert!(ui.err().contains("finds 2:"), "{}", ui.err());
+    assert_eq!(record(&project)["core"]["version"], "0.9.0");
+}
+
+#[test]
+fn a_library_too_old_from_github_comes_again_from_its_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let project = stm32_project(root.path());
+    let mono = root.path().join("mono");
+    in_folder(&mono.join("core-nrf"), "core", "");
+    let stm = in_folder(&mono.join("core-stm"), "core", "");
+    needs_a_core(&mono);
+    let (client, server) = github(&[("someone/mono", &mono)]);
+    server
+        .holding()
+        .commits
+        .insert("HEAD".to_string(), "a".repeat(40));
+    let asked = |library: &str| Request {
+        libraries: vec![library.to_string()],
+        project: Some(project.clone()),
+        ..Request::default()
+    };
+
+    // core 0.9.0 from someone/mono/core-stm, before the repository moved on.
+    at_version(&stm, "0.9.0");
+    let (code, ui) = run(client, &asked("someone/mono/core-stm"));
+    assert_eq!(code, 0, "{}\n{}", ui.out(), ui.err());
+    at_version(&stm, "1.0.0");
+
+    let (code, ui) = run(server.client(), &asked("someone/mono/addon"));
+
+    assert_eq!(code, 0, "{}\n{}", ui.out(), ui.err());
+    assert!(
+        ui.out().contains(
+            "someone/mono/core-stm@aaaaaaa, where the core in this project came from, is taken."
+        ),
+        "{}",
+        ui.out()
+    );
+    assert_eq!(record(&project)["core"]["version"], "1.0.0");
+    assert_eq!(
+        record(&project)["core"]["origin"]["source"],
+        "someone/mono/core-stm"
+    );
+}
+
+// ----------------------------------------------------------------------------
+// Variants: one of them goes in, for a chip or a board
+// ----------------------------------------------------------------------------
+
+const VARIANTS: &str = "variants:\n  nrf:\n    description: The nRF board\n    sources: [src/nrf.c]\n  stm:\n    \
+                        description: The STM board\n    sources: [src/stm.c]\n";
+const VARIANT_FILES: [(&str, &str); 2] =
+    [("src/nrf.c", "/* nrf */\n"), ("src/stm.c", "/* stm */\n")];
+
+/// demo in the variants given.
+fn in_variants(root: &Path, variants: &str) -> PathBuf {
+    library(
+        root,
+        "demo",
+        &format!("version: 1.0.0\nrequires:\n  libnima: 1.6.0\n{DEMO_CODE}{variants}"),
+        &VARIANT_FILES,
+    )
+}
+
+/// A run that installs demo into its own folder.
+fn installing(project: &Path, demo: &Path) -> Request {
+    let mut asked = request(project, &[demo]);
+    asked.folder = Some("demo".to_string());
+
+    asked
+}
+
+#[test]
+fn of_several_variants_the_one_to_take_is_asked() {
+    let root = tempfile::tempdir().unwrap();
+    let demo = in_variants(root.path(), VARIANTS);
+
+    // Nobody to ask: both are named, and nothing is taken at random.
+    let project = stm32_project(&root.path().join("first"));
+    let (code, ui) = run(offline(), &installing(&project, &demo));
+
+    assert_eq!(code, 2, "{}", ui.out());
+    assert!(
+        ui.err().contains(
+            "demo comes in 2 variants: nrf, The nRF board; stm, The STM board. Give the one this project takes \
+             with --variant, such as --variant nrf."
+        ),
+        "{}",
+        ui.err()
+    );
+    assert!(!project.join("demo").exists());
+
+    // The one picked goes in, and the record keeps it.
+    let project = stm32_project(&root.path().join("second"));
+    let mut ui = Watched::answering(&["2"]);
+    let code = flow::run_with(offline(), &installing(&project, &demo), &mut ui);
+
+    assert_eq!(code, 0, "{}\n{}", ui.out(), ui.err());
+    assert!(
+        ui.out().contains("demo comes in 2 variants:"),
+        "{}",
+        ui.out()
+    );
+    assert!(ui.out().contains("stm: The STM board"), "{}", ui.out());
+    assert!(project.join("demo/src/stm.c").is_file());
+    assert!(!project.join("demo/src/nrf.c").exists());
+    assert_eq!(record(&project)["demo"]["variant"], "stm");
+}
+
+#[test]
+fn a_variant_given_is_taken_without_a_question_and_kept_on_an_update() {
+    let root = tempfile::tempdir().unwrap();
+    let project = stm32_project(root.path());
+    let demo = in_variants(root.path(), VARIANTS);
+    let mut asked = installing(&project, &demo);
+    asked.variants = vec!["stm".to_string()];
+
+    let (code, ui) = run(offline(), &asked);
+
+    assert_eq!(code, 0, "{}\n{}", ui.out(), ui.err());
+    assert!(ui.asked.is_empty(), "{:?}", ui.asked);
+    assert!(
+        ui.out()
+            .contains("demo: the variant stm, as asked with --variant stm."),
+        "{}",
+        ui.out()
+    );
+    assert!(project.join("demo/src/stm.c").is_file());
+
+    // An update keeps it, with nobody asked, and says how to change it.
+    let (code, ui) = run(offline(), &installing(&project, &demo));
+
+    assert_eq!(code, 0, "{}\n{}", ui.out(), ui.err());
+    assert!(ui.asked.is_empty(), "{:?}", ui.asked);
+    assert!(
+        ui.out()
+            .contains("demo: the variant stm, as before. Change it with --variant nrf."),
+        "{}",
+        ui.out()
+    );
+    assert!(project.join("demo/src/stm.c").is_file());
+
+    // --variant changes it: the other's file goes, and this one's comes.
+    let mut asked = installing(&project, &demo);
+    asked.variants = vec!["nrf".to_string()];
+
+    let (code, ui) = run(offline(), &asked);
+
+    assert_eq!(code, 0, "{}\n{}", ui.out(), ui.err());
+    assert!(project.join("demo/src/nrf.c").is_file());
+    assert!(!project.join("demo/src/stm.c").exists());
+    assert_eq!(record(&project)["demo"]["variant"], "nrf");
+}
+
+#[test]
+fn the_only_variant_is_taken_without_a_question() {
+    let root = tempfile::tempdir().unwrap();
+    let project = stm32_project(root.path());
+    let demo = in_variants(
+        root.path(),
+        "variants:\n  nrf:\n    description: The nRF board\n    sources: [src/nrf.c]\n",
+    );
+
+    let (code, ui) = run(offline(), &installing(&project, &demo));
+
+    assert_eq!(code, 0, "{}\n{}", ui.out(), ui.err());
+    assert!(
+        ui.out()
+            .contains("demo: the variant nrf, the only one it has."),
+        "{}",
+        ui.out()
+    );
+    assert!(project.join("demo/src/nrf.c").is_file());
+    assert_eq!(record(&project)["demo"]["variant"], "nrf");
+}
+
+#[test]
+fn a_variant_no_library_of_the_run_has_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let project = stm32_project(root.path());
+    let demo = in_variants(root.path(), VARIANTS);
+    let mut asked = installing(&project, &demo);
+    asked.variants = vec!["esp".to_string()];
+
+    let mut ui = Watched::answering(&["1"]);
+    let code = flow::run_with(offline(), &asked, &mut ui);
+
+    assert_eq!(code, 2, "{}", ui.out());
+    assert!(
+        ui.err()
+            .contains("No variant called esp. demo has nrf, stm."),
+        "{}",
+        ui.err()
+    );
+    assert!(!project.join("demo").exists());
+}
+
+#[test]
+fn a_library_that_comes_in_as_a_requirement_is_asked_its_variant_too() {
+    let root = tempfile::tempdir().unwrap();
+    let mono = root.path().join("mono");
+    put(&mono.join("core"), &VARIANT_FILES);
+    in_folder(&mono.join("core"), "core", VARIANTS);
+    let addon = in_folder(
+        &mono.join("addon"),
+        "addon",
+        &needing(&["- source: ../core\n      minimum: 1.0.0"]),
+    );
+
+    // Nobody to ask: refused before anything goes in, naming the variants and how to give one.
+    let project = stm32_project(&root.path().join("first"));
+    let (code, ui) = run(offline(), &request(&project, &[&addon]));
+
+    assert_eq!(code, 2, "{}", ui.out());
+    assert!(
+        ui.err()
+            .contains("core, which addon needs: core comes in 2 variants"),
+        "{}",
+        ui.err()
+    );
+    assert!(!project.join("addon").exists());
+
+    let project = stm32_project(&root.path().join("second"));
+    let mut ui = Watched::answering(&["nrf"]);
+    let code = flow::run_with(offline(), &request(&project, &[&addon]), &mut ui);
+
+    assert_eq!(code, 0, "{}\n{}", ui.out(), ui.err());
+    assert!(project.join("core/src/nrf.c").is_file());
+    assert_eq!(record(&project)["core"]["variant"], "nrf");
+}
+
+#[test]
+fn a_library_from_github_brings_the_files_of_every_variant() {
+    let root = tempfile::tempdir().unwrap();
+    let project = stm32_project(root.path());
+    let demo = in_variants(root.path(), VARIANTS);
+    let (client, server) = github(&[("someone/demo", &demo)]);
+    let asked = Request {
+        libraries: vec!["someone/demo".to_string()],
+        project: Some(project.clone()),
+        folder: Some("demo".to_string()),
+        variants: vec!["stm".to_string()],
+        ..Request::default()
+    };
+
+    let (code, ui) = run(client, &asked);
+
+    assert_eq!(code, 0, "{}\n{}", ui.out(), ui.err());
+    assert!(project.join("demo/src/stm.c").is_file());
+
+    // Which one is taken is settled once the library is on disk, so the answer needs no second download.
+    let fetched: Vec<String> = server.seen().iter().map(|seen| seen.file()).collect();
+
+    assert!(
+        fetched.iter().any(|file| file.ends_with("src/nrf.c")),
+        "{fetched:?}"
+    );
+}
+
+// ----------------------------------------------------------------------------
+// A list of libraries: a repository of several names them at its top, and the run asks which
+// ----------------------------------------------------------------------------
+
+/// A folder as the record keeps it and a run is given it.
+fn posix(path: &Path) -> String {
+    libnima_core::paths::posix(&libnima_core::paths::resolve(path))
+}
+
+#[test]
+fn the_libraries_a_list_names_are_offered_and_those_picked_go_in() {
+    let root = tempfile::tempdir().unwrap();
+    let project = stm32_project(root.path());
+    let mono = several(root.path(), LIST);
+    let mut ui = Watched::answering(&["1,2"]);
+
+    let code = flow::run_with(offline(), &request(&project, &[&mono]), &mut ui);
+
+    assert_eq!(code, 0, "{}\n{}", ui.out(), ui.err());
+    assert!(ui.out().contains("lists 3 libraries:"), "{}", ui.out());
+    assert!(ui.out().contains("1  core 1.0.0: The core"), "{}", ui.out());
+    assert!(ui.out().contains("2  led 1.0.0: The LEDs"), "{}", ui.out());
+    assert!(ui.out().contains("3  addon 1.0.0"), "{}", ui.out());
+    assert!(project.join("core/inc/core.h").is_file());
+    assert!(project.join("led/inc/led.h").is_file());
+    assert!(!project.join("addon").exists());
+
+    // Each as if its folder had been given: the record says where it came from, for an update.
+    assert_eq!(record(&project)["core"]["origin"]["kind"], "folder");
+    assert!(
+        record(&project)["core"]["origin"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("mono/core"),
+        "{:?}",
+        record(&project)["core"]
+    );
+}
+
+#[test]
+fn a_list_with_nobody_to_pick_installs_nothing_and_says_how_to_name_them() {
+    let root = tempfile::tempdir().unwrap();
+    let project = stm32_project(root.path());
+    let mono = several(root.path(), LIST);
+
+    let (code, ui) = run(offline(), &request(&project, &[&mono]));
+
+    assert_eq!(code, 2, "{}", ui.out());
+    assert!(
+        ui.err().contains("lists 3 libraries: core, led, addon.")
+            && ui
+                .err()
+                .contains(&format!("libnima {}", posix(&mono.join("core")))),
+        "{}",
+        ui.err()
+    );
+    // The project's own Core is no core on a disk that ignores case: the library's header says whether it went in.
+    assert!(!project.join("core/inc/core.h").exists());
+}
+
+#[test]
+fn a_library_picked_from_a_list_brings_what_it_needs() {
+    let root = tempfile::tempdir().unwrap();
+    let project = stm32_project(root.path());
+    let mono = several(root.path(), LIST);
+    let mut ui = Watched::answering(&["addon"]);
+
+    let code = flow::run_with(offline(), &request(&project, &[&mono]), &mut ui);
+
+    assert_eq!(code, 0, "{}\n{}", ui.out(), ui.err());
+    assert!(project.join("addon/inc/addon.h").is_file());
+    assert!(project.join("core/inc/core.h").is_file());
+    assert!(!project.join("led").exists());
+    assert_eq!(needs_of(&project, "addon"), ["core"]);
+}
+
+#[test]
+fn a_wildcard_in_a_list_offers_every_folder_that_holds_a_library() {
+    let root = tempfile::tempdir().unwrap();
+    let project = stm32_project(root.path());
+    let mono = several(
+        root.path(),
+        "requires:\n  libnima: 1.6.0\nlibraries:\n  - ./*\n",
+    );
+    put(&mono.join("docs"), &[("readme.md", "# docs\n")]);
+    let mut ui = Watched::answering(&["*"]);
+
+    let code = flow::run_with(offline(), &request(&project, &[&mono]), &mut ui);
+
+    assert_eq!(code, 0, "{}\n{}", ui.out(), ui.err());
+    // In the order of their folders, and docs, which holds none, not among them.
+    assert!(ui.out().contains("lists 3 libraries:"), "{}", ui.out());
+    assert!(
+        position(&ui.out(), "1  addon") < position(&ui.out(), "2  core")
+            && position(&ui.out(), "2  core") < position(&ui.out(), "3  led"),
+        "{}",
+        ui.out()
+    );
+    assert!(!ui.out().contains("docs"), "{}", ui.out());
+
+    for name in ["addon", "core", "led"] {
+        assert!(project.join(format!("{name}/inc/{name}.h")).is_file());
+    }
+}
+
+#[test]
+fn a_library_of_a_list_that_cannot_be_read_is_left_out_with_the_reason() {
+    let root = tempfile::tempdir().unwrap();
+    let project = stm32_project(root.path());
+    let mono = several(
+        root.path(),
+        "requires:\n  libnima: 1.6.0\nlibraries:\n  - ./core\n  - ./gone\n",
+    );
+    let mut ui = Watched::answering(&["1"]);
+
+    let code = flow::run_with(offline(), &request(&project, &[&mono]), &mut ui);
+
+    assert_eq!(code, 0, "{}\n{}", ui.out(), ui.err());
+    assert!(ui.out().contains("./gone is left out: "), "{}", ui.out());
+    assert!(ui.out().contains("lists 1 library:"), "{}", ui.out());
+    assert!(project.join("core/inc/core.h").is_file());
+}
+
+#[test]
+fn a_list_on_github_fetches_each_library_picked_from_its_folder_at_the_same_commit() {
+    let root = tempfile::tempdir().unwrap();
+    let project = stm32_project(root.path());
+    let mono = several(root.path(), LIST);
+    let (client, server) = github(&[("someone/mono", &mono)]);
+    let commit = "a".repeat(40);
+    server
+        .holding()
+        .commits
+        .insert("HEAD".to_string(), commit.clone());
+    let asked = Request {
+        libraries: vec!["someone/mono".to_string()],
+        project: Some(project.clone()),
+        ..Request::default()
+    };
+    let mut ui = Watched::answering(&["led"]);
+
+    let code = flow::run_with(client, &asked, &mut ui);
+
+    assert_eq!(code, 0, "{}\n{}", ui.out(), ui.err());
+    assert!(
+        ui.out().contains("someone/mono lists 3 libraries:"),
+        "{}",
+        ui.out()
+    );
+    assert!(project.join("led/inc/led.h").is_file());
+    assert!(!project.join("core/inc/core.h").exists());
+    assert_eq!(
+        record(&project)["led"]["origin"]["source"],
+        "someone/mono/led"
+    );
+    assert!(
+        server.seen().iter().all(|seen| seen.reference() == commit),
+        "{:?}",
+        server.seen()
+    );
+}
+
+#[test]
+fn a_list_on_github_at_a_ref_takes_its_libraries_at_that_ref() {
+    let root = tempfile::tempdir().unwrap();
+    let project = stm32_project(root.path());
+    let mono = several(
+        root.path(),
+        "requires:\n  libnima: 1.6.0\nlibraries:\n  - ./*\n",
+    );
+    let (client, server) = github(&[("someone/mono", &mono)]);
+    let asked = Request {
+        libraries: vec!["someone/mono@v2".to_string()],
+        project: Some(project.clone()),
+        ..Request::default()
+    };
+    let mut ui = Watched::answering(&["core"]);
+
+    let code = flow::run_with(client, &asked, &mut ui);
+
+    assert_eq!(code, 0, "{}\n{}", ui.out(), ui.err());
+    assert_eq!(
+        record(&project)["core"]["origin"]["source"],
+        "someone/mono/core"
+    );
+    assert_eq!(record(&project)["core"]["origin"]["ref"], "v2");
+    assert!(
+        server.seen().iter().all(|seen| seen.reference() == "v2"),
+        "{:?}",
+        server.seen()
+    );
+}
+
+#[test]
+fn a_list_in_a_zip_is_refused_with_the_way_forward() {
+    let root = tempfile::tempdir().unwrap();
+    let project = stm32_project(root.path());
+    let mono = several(root.path(), LIST);
+    let archive = zip_of(&mono, &root.path().join("mono-main.zip"), "mono-main");
+
+    let (code, ui) = run(offline(), &request(&project, &[&archive]));
+
+    assert_eq!(code, 2, "{}", ui.out());
+    assert!(
+        ui.err().contains("is a list of libraries") && ui.err().contains("unpack it"),
+        "{}",
+        ui.err()
     );
 }
 

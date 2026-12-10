@@ -559,6 +559,41 @@ pub fn version(root: &Path, tag: &str, name: &str, body: &str, files: &[(&str, &
     library(&holder, name, body, files)
 }
 
+/// The list at the top of a repository of several libraries: core, led, and addon.
+pub const LIST: &str = "description: Every library of the products\nrequires:\n  libnima: 1.6.0\nlibraries:\n  - ./core\n  - \
+                        ./led\n  - ./addon\n";
+
+/// One library of a repository of several, in `folder`, with a header named after it, so that two of them can go into
+/// one project.
+pub fn one_of_several(folder: &Path, name: &str, more: &str) -> PathBuf {
+    put(folder, &[(&format!("inc/{name}.h"), "/* header */\n")]);
+    write(
+        folder.join("libnima.yml"),
+        &format!(
+            "name: {name}\nplatform: stm32\nversion: 1.0.0\nheaders:\n  - inc/{name}.h\n{more}"
+        ),
+    );
+
+    folder.to_path_buf()
+}
+
+/// A repository of several libraries, mono in `root`, with `list` at its top: core, led, and addon, which needs the core
+/// beside it.
+pub fn several(root: &Path, list: &str) -> PathBuf {
+    let mono = root.join("mono");
+
+    one_of_several(&mono.join("core"), "core", "description: The core\n");
+    one_of_several(&mono.join("led"), "led", "description: The LEDs\n");
+    one_of_several(
+        &mono.join("addon"),
+        "addon",
+        "requires:\n  libraries:\n    - source: ../core\n      minimum: 1.0.0\n",
+    );
+    write(mono.join("libnima.yml"), list);
+
+    mono
+}
+
 /// A run with what it is given, on a project, with nobody at the keyboard.
 pub fn request(project: &Path, libraries: &[&Path]) -> Request {
     Request {

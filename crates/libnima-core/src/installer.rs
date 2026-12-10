@@ -1654,6 +1654,14 @@ fn record_install(
         }),
     );
 
+    // The variant that went in, of a library that comes in several, kept for the next install. A library that has none
+    // has no such line.
+    if let Some(variant) = &library.variant
+        && let Some(entry) = libraries.get_mut(&library.name)
+    {
+        entry["variant"] = json!(variant);
+    }
+
     // Installed again with nothing changed, it keeps the time it went in, so the record is left as it was.
     if let Some(previous) = &previous
         && let Some(entry) = libraries.get_mut(&library.name)

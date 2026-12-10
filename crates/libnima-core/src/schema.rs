@@ -7,7 +7,7 @@
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::manifest::{CATEGORIES, KINDS};
+use crate::manifest::{CATEGORIES, KINDS, TOP_ONLY};
 use crate::yaml::split_key;
 
 /// What a key takes.
@@ -124,7 +124,7 @@ pub const GROUPS: [Group; 10] = [
     },
     Group {
         name: "Options",
-        keys: &["options"],
+        keys: &["options", "variants"],
         platform: None,
     },
     Group {
@@ -416,16 +416,18 @@ pub static KEYS: &[Key] = &[
         path: "requires.libraries",
         shape: Shape::Lines,
         label: "Libraries",
-        help: "Other libraries, installed first when missing: osal >= 1.0.0, owner/lib or owner/lib@v1.2.0. A library from \
-               that repository counts, whatever its name. A ref is only where a missing one is fetched from, and sets no \
-               minimum: owner/lib@v1.2.0 >= 1.2.0 does.",
+        help: "Other libraries, installed first when missing: osal >= 1.0.0, owner/lib or owner/lib@v1.2.0, a folder of a \
+               repository, owner/repo/lib, or a folder beside this library, ../lib, where * and ? in a folder's name take \
+               any of several: ../core-*. A library from that repository or folder counts, whatever its name. A ref is \
+               only where a missing one is fetched from, and sets no minimum: owner/lib@v1.2.0 >= 1.2.0 does.",
         example: "- osal >= 1.0.0",
         ..BLANK
     },
     Key {
         path: "requires.libraries[].source",
         label: "Source",
-        help: "Where it comes from, owner/name or owner/name@ref.",
+        help: "Where it comes from: owner/name or owner/name@ref, owner/name/folder for a folder of the repository, or \
+               ../folder beside this library, where * and ? in a folder's name take any of several.",
         example: "owner/other@v2.9.3",
         ..BLANK
     },
@@ -446,7 +448,8 @@ pub static KEYS: &[Key] = &[
     Key {
         path: "requires.libraries[].name",
         label: "Name",
-        help: "Its name in the project, when that is not the repository's.",
+        help: "Its name in the project, when that is not the repository's or the folder's, and always with a * or ? in \
+               the folder's name.",
         example: "other",
         ..BLANK
     },
@@ -769,6 +772,23 @@ pub static KEYS: &[Key] = &[
         label: "Into the project",
         help: "A file or folder for the project's folder, as the library's own.",
         example: "tools",
+        ..BLANK
+    },
+    Key {
+        path: "variants",
+        shape: Shape::Named,
+        label: "Variants",
+        help: "Versions of it, one for each chip or board, of which one goes in. Each name is what is typed after --variant, \
+               and what it gives is added to the top of the file.",
+        example: "nrf54l15:\n  description: nRF54L15, on the board gtec_ble\n  sources:\n    - src/example.c",
+        fresh: r#"{"description": "The chip or board it is for"}"#,
+        ..BLANK
+    },
+    Key {
+        path: "variants.*.description",
+        label: "Description",
+        help: "What the question about it shows.",
+        example: "nRF54L15, on the board gtec_ble",
         ..BLANK
     },
     Key {
@@ -1219,9 +1239,20 @@ pub static KEYS: &[Key] = &[
     },
 ];
 
-/// The key at a path of the table.
+/// The key at a path of the table. A key a variant gives is the key the top of the file gives.
 pub fn find(path: &str) -> Option<&'static Key> {
-    KEYS.iter().find(|key| key.path == path)
+    KEYS.iter()
+        .find(|key| key.path == path)
+        .or_else(|| at_the_top(path).and_then(find))
+}
+
+/// A path below a variant as the path at the top of the file it stands for: a variant gives what the top does, but what
+/// only the top gives, and its own description.
+fn at_the_top(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("variants.*.")?;
+    let top = rest.split(['.', '[']).next().unwrap_or(rest);
+
+    (top != "description" && !TOP_ONLY.contains(&top)).then_some(rest)
 }
 
 /// Where a key stands among those a file gives, for putting a new one in its place.
@@ -1236,11 +1267,26 @@ fn parent_of(path: &str) -> &str {
     path.rfind('.').map_or("", |at| &path[..at])
 }
 
-/// The keys right below a path.
+/// The keys right below a path. Below a variant, its description and the keys of the top of the file a variant can give.
 pub fn children(path: &str) -> Vec<&'static Key> {
-    KEYS.iter()
+    if let Some(top) = at_the_top(path) {
+        return children(top);
+    }
+
+    let mut found: Vec<&'static Key> = KEYS
+        .iter()
         .filter(|key| parent_of(key.path) == path)
-        .collect()
+        .collect();
+
+    if path == "variants.*" {
+        found.extend(KEYS.iter().filter(|key| {
+            parent_of(key.path).is_empty()
+                && key.path != "description"
+                && !TOP_ONLY.contains(&key.path)
+        }));
+    }
+
+    found
 }
 
 /// Whether a key at the top of a file is one this table has, the same as the reader takes.
@@ -1720,11 +1766,30 @@ pub fn json_schema() -> Value {
     root["$id"] =
         json!("https://raw.githubusercontent.com/nimaltd/libNIMA/main/docs/libnima.schema.json");
     root["title"] = json!("libnima.yml");
-    root["description"] =
-        json!("What a library is and what goes where when it is installed. See docs/FORMAT.md.");
-    root["required"] = json!(["name", "platform"]);
-    // Headers, or sources, or both: a library of neither has nothing to install.
-    root["anyOf"] = json!([{ "required": ["headers"] }, { "required": ["sources"] }]);
+    root["description"] = json!(
+        "What a library is and what goes where when it is installed, or at the top of a repository of several, the list of \
+         them. See docs/FORMAT.md."
+    );
+    // A list of libraries is no library, and libraries at its top is what tells it apart: no key of the table is a list's.
+    root["properties"]["libraries"] = json!({
+        "description": "The libraries of this repository, for libnima given it to ask which of them to install: ./ and a \
+                        folder below this file's, * and ? in a folder's name taking every folder they match, or another \
+                        repository on GitHub, such as owner/repo or owner/repo/folder. A file with libraries is a list, and \
+                        gives description and requires.libnima besides.",
+        "type": "array",
+        "minItems": 1,
+        "items": { "type": "string" },
+    });
+    root["if"] = json!({ "required": ["libraries"] });
+    root["then"] = json!({
+        "propertyNames": { "enum": ["libraries", "description", "requires"] },
+        "properties": { "requires": { "propertyNames": { "enum": ["libnima"] } } },
+    });
+    root["else"] = json!({
+        "required": ["name", "platform"],
+        // Headers, or sources, or both: a library of neither has nothing to install.
+        "anyOf": [{ "required": ["headers"] }, { "required": ["sources"] }],
+    });
     // A key it does not know at the top is only a warning, so a newer file still reads.
     root["additionalProperties"] = json!(true);
 
@@ -1846,6 +1911,30 @@ fn schema_of(key: &Key) -> Value {
             json!({ "type": "array", "items": item })
         }
         Shape::Section => schema_below(key.path),
+        // A variant gives what the top of the file does, so each of those keys is the top's own.
+        Shape::Named if key.path == "variants" => {
+            let mut properties = Map::new();
+
+            for child in children("variants.*") {
+                let name = child.path.rsplit('.').next().unwrap_or(child.path);
+                let found = if parent_of(child.path).is_empty() {
+                    json!({ "$ref": format!("#/properties/{name}") })
+                } else {
+                    schema_of(child)
+                };
+
+                properties.insert(name.to_string(), found);
+            }
+
+            json!({
+                "type": "object",
+                "additionalProperties": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": properties,
+                },
+            })
+        }
         Shape::Named => json!({
             "type": "object",
             "additionalProperties": schema_below(&format!("{}.*", key.path)),
@@ -2171,6 +2260,11 @@ mod tests {
             let text = block.split("```").next().unwrap();
             let node = yaml::loads(text).unwrap().unwrap();
 
+            // A list of libraries is no library's file, and its keys are its own, as manifest::library_list() reads them.
+            if node.as_map().is_some_and(manifest::is_list) {
+                continue;
+            }
+
             walk_page(&node, "", &mut seen, &mut strange);
         }
 
@@ -2449,7 +2543,14 @@ mod tests {
     fn the_schema_says_what_the_keys_are() {
         let found = json_schema();
 
-        assert_eq!(found["required"], json!(["name", "platform"]));
+        // A library's file needs what a library is; a list's, the libraries, and none of a library's keys.
+        assert_eq!(found["if"], json!({ "required": ["libraries"] }));
+        assert_eq!(found["else"]["required"], json!(["name", "platform"]));
+        assert_eq!(
+            found["then"]["propertyNames"]["enum"],
+            json!(["libraries", "description", "requires"])
+        );
+        assert_eq!(found["properties"]["libraries"]["type"], "array");
         assert_eq!(found["additionalProperties"], json!(true));
         assert_eq!(found["properties"]["kind"]["enum"], json!(KINDS));
         assert_eq!(

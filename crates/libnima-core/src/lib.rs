@@ -12,6 +12,7 @@ pub mod download;
 pub mod files;
 pub mod flow;
 pub mod installer;
+pub mod list;
 pub mod look;
 pub mod manifest;
 pub mod outline;

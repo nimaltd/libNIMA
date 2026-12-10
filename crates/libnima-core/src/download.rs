@@ -283,12 +283,46 @@ fn on_github(source: &str, host: &str) -> Result<(), DownloadError> {
     )))
 }
 
-/// Owner, repository name and ref from a source: "owner/name@v1.2.0", "name", or a GitHub URL, a /tree/<ref> one
-/// included, or an SSH clone address of GitHub. The ref is None when none is named, which means the repository's default
-/// branch. An address on another host is refused.
-pub fn split_ref(source: &str) -> Result<(String, String, Option<String>), DownloadError> {
+/// Where a library is on GitHub: its repository, its folder there when it is not at the repository's top, and the ref
+/// named, None for the default branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Address {
+    pub owner: String,
+    pub repo: String,
+    /// A forward slash path from the repository's top.
+    pub folder: Option<String>,
+    pub reference: Option<String>,
+    /// The ref came after /tree/ in an address, where a folder may follow it: tree/main/core is the folder core at main,
+    /// or the branch main/core, which only GitHub can say.
+    tree: bool,
+}
+
+impl Address {
+    /// owner/name, with the folder after it: where the library is, as a run is given it and the record keeps it.
+    pub fn place(&self) -> String {
+        match &self.folder {
+            Some(folder) => format!("{}/{}/{folder}", self.owner, self.repo),
+            None => format!("{}/{}", self.owner, self.repo),
+        }
+    }
+
+    /// A path of the library's, as a path of its repository.
+    fn path(&self, path: &str) -> String {
+        match &self.folder {
+            Some(folder) => format!("{folder}/{path}"),
+            None => path.to_string(),
+        }
+    }
+}
+
+/// Where a source is on GitHub: "owner/name@v1.2.0", "name", "owner/name/folder" for a library in a folder of the
+/// repository, a GitHub URL, a /tree/<ref> one included, or an SSH clone address of GitHub. The ref is None when none is
+/// named, which means the repository's default branch. An address on another host is refused, and so is a folder that
+/// climbs out of the repository.
+pub fn address(source: &str) -> Result<Address, DownloadError> {
     let mut text = source.trim().to_string();
     let mut reference = None;
+    let mut tree = false;
 
     // An SSH clone address names a repository on a host: git@github.com:owner/name.git, or ssh://git@github.com/owner/
     // name.git. Read as a name with a ref after its @, it was the library nimaltd/git.
@@ -304,19 +338,26 @@ pub fn split_ref(source: &str) -> Result<(String, String, Option<String>), Downl
 
         on_github(source, &host)?;
 
-        let (owner, repo) = split(&path)?;
+        let (owner, repo, folder) = split(&path)?;
 
-        return Ok((owner, repo, None));
+        return Ok(Address {
+            owner,
+            repo,
+            folder,
+            reference: None,
+            tree: false,
+        });
     }
 
     if text.starts_with("http://") || text.starts_with("https://") {
         let trimmed = text.trim_end_matches('/').to_string();
         let parts: Vec<&str> = trimmed.split('/').collect();
 
-        // https://github.com/owner/repo/tree/v1.2.0, as a browser shows a tag.
+        // https://github.com/owner/repo/tree/v1.2.0, as a browser shows a tag, or tree/main/core for a folder.
         if parts.len() > 6 && parts[5] == "tree" {
             reference = Some(parts[6..].join("/"));
             text = parts[..5].join("/");
+            tree = true;
         }
     } else if let Some((head, tail)) = text.clone().split_once('@') {
         if tail.is_empty() || tail.contains("..") || tail.starts_with('-') {
@@ -330,13 +371,26 @@ pub fn split_ref(source: &str) -> Result<(String, String, Option<String>), Downl
         reference = Some(tail.to_string());
     }
 
-    let (owner, repo) = split(&text)?;
+    let (owner, repo, folder) = split(&text)?;
 
-    Ok((owner, repo, reference))
+    Ok(Address {
+        owner,
+        repo,
+        folder,
+        reference,
+        tree,
+    })
 }
 
-/// Owner and repository name from a bare name, an owner/name pair, or a URL.
-fn split(source: &str) -> Result<(String, String), DownloadError> {
+/// Owner, repository name and ref from a source, as address() reads it: the repository alone, a folder in it left out.
+pub fn split_ref(source: &str) -> Result<(String, String, Option<String>), DownloadError> {
+    let found = address(source)?;
+
+    Ok((found.owner, found.repo, found.reference))
+}
+
+/// Owner, repository name and the folder in it, from a bare name, owner/name, owner/name/folder, or a URL.
+fn split(source: &str) -> Result<(String, String, Option<String>), DownloadError> {
     let text = source.trim().trim_end_matches('/');
     let text = text.strip_suffix(".git").unwrap_or(text);
 
@@ -357,25 +411,94 @@ fn split(source: &str) -> Result<(String, String), DownloadError> {
             )));
         }
 
-        return Ok((parts[1].to_string(), parts[2].to_string()));
+        return Ok((parts[1].to_string(), parts[2].to_string(), None));
     }
 
-    if let Some((owner, repo)) = text.split_once('/') {
-        if !owner.is_empty() && !repo.is_empty() {
-            return Ok((owner.to_string(), repo.to_string()));
+    if let Some((owner, rest)) = text.split_once('/') {
+        let (repo, folder) = match rest.split_once('/') {
+            Some((repo, folder)) => (repo, Some(folder)),
+            None => (rest, None),
+        };
+
+        if owner.is_empty() || repo.is_empty() {
+            return Err(DownloadError::new(format!(
+                "Could not work out the repository from {}.",
+                crate::yaml::quoted(source)
+            )));
         }
 
-        return Err(DownloadError::new(format!(
-            "Could not work out the repository from {}.",
-            crate::yaml::quoted(source)
-        )));
+        let folder = match folder {
+            Some(folder) => folder_of(source, folder)?,
+            None => None,
+        };
+
+        return Ok((owner.to_string(), repo.to_string(), folder));
     }
 
     if text.is_empty() {
         return Err(DownloadError::new("No library name given."));
     }
 
-    Ok((DEFAULT_OWNER.to_string(), text.to_string()))
+    Ok((DEFAULT_OWNER.to_string(), text.to_string(), None))
+}
+
+/// A folder of a repository, as a source names it after owner/name: a path from the repository's top, which cannot
+/// climb out of it. None for the top itself.
+fn folder_of(source: &str, folder: &str) -> Result<Option<String>, DownloadError> {
+    let parts: Vec<&str> = folder
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+
+    if parts.contains(&"..") {
+        return Err(DownloadError::new(format!(
+            "{} names a folder outside the repository. A folder of one is a path from its top, with no .. in it.",
+            crate::yaml::quoted(source)
+        )));
+    }
+
+    Ok((!parts.is_empty()).then(|| parts.join("/")))
+}
+
+/// A source with * or ? in its folder: refused where one library is fetched, since only a requirement picks one of
+/// several.
+fn refuse_pattern(source: &str, at: &Address) -> Result<(), DownloadError> {
+    if at
+        .folder
+        .as_deref()
+        .is_some_and(|folder| folder.contains(['*', '?']))
+    {
+        return Err(DownloadError::new(format!(
+            "{} names its folder with a wildcard, which picks one of several libraries only in requires.libraries. Give \
+             the one folder.",
+            crate::yaml::quoted(source)
+        )));
+    }
+
+    Ok(())
+}
+
+/// A repository's listing as the library in `folder` sees it: the paths below that folder, from it.
+fn below(listing: Vec<String>, folder: Option<&str>) -> Vec<String> {
+    let Some(folder) = folder else {
+        return listing;
+    };
+    let prefix = format!("{folder}/");
+
+    listing
+        .into_iter()
+        .filter_map(|path| path.strip_prefix(&prefix).map(str::to_string))
+        .collect()
+}
+
+/// A source's place on GitHub, and the ref its files come from: the commit the ref asked for is now, when GitHub says,
+/// so a push half way through cannot mix two versions, else the ref itself, else the default branch.
+struct Located {
+    at: Address,
+    /// The ref as the user gave it, None for the default branch.
+    asked: Option<String>,
+    commit: Option<String>,
+    reference: String,
 }
 
 /// The headers and the sources of a manifest or an option.
@@ -391,11 +514,75 @@ fn code_of(data: &Mapping) -> Vec<Node> {
     found
 }
 
-/// Every repository path or pattern a parsed manifest refers to.
+/// The forms a parsed manifest takes: itself, or itself with each of its variants put in. Which variant goes in is settled
+/// once the library is on disk, so the files of every one come, and the answer needs no second download.
+fn forms_of(data: &Mapping) -> Vec<Mapping> {
+    let names: Vec<String> = data
+        .given("variants")
+        .and_then(Node::as_map)
+        .map(|variants| {
+            variants
+                .entries
+                .iter()
+                .map(|entry| entry.key.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if names.is_empty() {
+        return vec![data.clone()];
+    }
+
+    // One that cannot be put in brings nothing: reading the library says why.
+    names
+        .iter()
+        .filter_map(|name| manifest::with_variant(data, name).ok())
+        .collect()
+}
+
+/// The extras a form of a manifest names, by what is fetched for each.
+fn extras_named(form: &Mapping) -> Vec<String> {
+    form.given("extras")
+        .and_then(Node::as_list)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|item| match item.as_map() {
+            Some(map) => map
+                .given("from")
+                .or_else(|| map.given("to"))
+                .or_else(|| map.given("root"))
+                .map(Node::text),
+            None => Some(item.text()),
+        })
+        .collect()
+}
+
+/// Every repository path or pattern a parsed manifest refers to, those of each of its variants included.
+fn listed_entries(data: &Mapping) -> Vec<String> {
+    let forms = forms_of(data);
+
+    if let [only] = forms.as_slice() {
+        return entries_of(only);
+    }
+
+    let mut entries: Vec<String> = Vec::new();
+
+    for form in &forms {
+        for entry in entries_of(form) {
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+        }
+    }
+
+    entries
+}
+
+/// Every repository path or pattern one form of a manifest refers to.
 ///
 /// An entry is either a plain path, a folder, a wildcard, or a {from, to} pair, and only the "from" side names something
 /// to download.
-fn listed_entries(data: &Mapping) -> Vec<String> {
+fn entries_of(data: &Mapping) -> Vec<String> {
     let mut listed = code_of(data);
     let options = data.given("options").and_then(Node::as_map);
     let bodies: Vec<&Mapping> = options
@@ -510,9 +697,12 @@ pub struct Client {
     quick: Agent,
     pause: Duration,
     resolved: HashMap<(String, String, Option<String>), Option<String>>,
-    manifests: HashMap<(String, String, String), (Vec<u8>, String)>,
+    manifests: Manifests,
     origins: HashMap<PathBuf, Map<String, Value>>,
 }
+
+/// A manifest's bytes and name, by owner, name, ref and the library's folder in the repository, "" for its top.
+type Manifests = HashMap<(String, String, String, String), (Vec<u8>, String)>;
 
 impl Client {
     /// `key` is a token given for this run, which comes before the environment.
@@ -794,22 +984,26 @@ impl Client {
     /// problem.
     ///
     /// `asked` is the ref as the user gave it, for the message: None for the default branch, which `reference` is then
-    /// the commit of.
+    /// the commit of. A library in a folder of the repository has its file in that folder.
     fn manifest_of(
         &mut self,
-        owner: &str,
-        repo: &str,
+        at: &Address,
         reference: &str,
         asked: Option<&str>,
     ) -> Result<(Vec<u8>, String), DownloadError> {
-        let key = (owner.to_string(), repo.to_string(), reference.to_string());
+        let key = (
+            at.owner.clone(),
+            at.repo.clone(),
+            reference.to_string(),
+            at.folder.clone().unwrap_or_default(),
+        );
 
         if let Some(found) = self.manifests.get(&key) {
             return Ok(found.clone());
         }
 
         for name in MANIFEST_NAMES {
-            match self.fetch_file(owner, repo, reference, name) {
+            match self.fetch_file(&at.owner, &at.repo, reference, &at.path(name)) {
                 Ok(data) => {
                     let found = (data, name.to_string());
                     self.manifests.insert(key, found.clone());
@@ -828,11 +1022,121 @@ impl Client {
 
         Err(DownloadError {
             message: format!(
-                "{MANIFEST_NAME} does not exist in {owner}/{repo} {place}.{}",
+                "{MANIFEST_NAME} does not exist in {} {place}.{}",
+                at.place(),
                 private_hint(self.token.as_ref())
             ),
             not_found: true,
         })
+    }
+
+    /// A /tree/ address's ref and folder told apart. tree/main/core is the branch main/core when GitHub knows one, else
+    /// the folder core at the shortest ref GitHub knows, main. When GitHub cannot say, the whole of it stays the ref, as
+    /// before folders were read, which raw.githubusercontent still takes.
+    fn split_tree(&mut self, at: &mut Address) {
+        let Some(whole) = at
+            .reference
+            .clone()
+            .filter(|whole| at.tree && whole.contains('/'))
+        else {
+            return;
+        };
+
+        if self.resolve(&at.owner, &at.repo, Some(&whole)).is_some() {
+            return;
+        }
+
+        let parts: Vec<&str> = whole.split('/').collect();
+
+        for end in 1..parts.len() {
+            let reference = parts[..end].join("/");
+
+            if self
+                .resolve(&at.owner, &at.repo, Some(&reference))
+                .is_some()
+            {
+                if let Ok(folder) = folder_of(&whole, &parts[end..].join("/")) {
+                    at.reference = Some(reference);
+                    at.folder = folder;
+                }
+
+                return;
+            }
+        }
+    }
+
+    /// Where a source is on GitHub, and the ref its files come from.
+    fn locate(&mut self, source: &str, reference: Option<&str>) -> Result<Located, DownloadError> {
+        let mut at = address(source)?;
+
+        self.split_tree(&mut at);
+
+        let asked = one_ref(source, at.reference.take(), reference)?;
+        let commit = self.resolve(&at.owner, &at.repo, asked.as_deref());
+        let reference = commit
+            .clone()
+            .or_else(|| asked.clone())
+            .unwrap_or_else(|| DEFAULT_REF.to_string());
+
+        Ok(Located {
+            at,
+            asked,
+            commit,
+            reference,
+        })
+    }
+
+    /// The libraries a source with * or ? in its folder names, owner/name/folder@ref for each folder of the repository it
+    /// matches that holds a libnima.yml, in order. GitHub's list of the repository's files says which folders there are,
+    /// and when it cannot be had, the reason.
+    pub fn candidates(&mut self, source: &str) -> Result<Vec<String>, DownloadError> {
+        let found = self.locate(source, None)?;
+        let pattern = found.at.folder.clone().unwrap_or_default();
+        let listing = self
+            .tree(&found.at.owner, &found.at.repo, &found.reference)
+            .map_err(|why| {
+                DownloadError::new(format!(
+                    "GitHub's list of the files of {}/{}, which says which folders there are, could not be had: {why}.",
+                    found.at.owner, found.at.repo
+                ))
+            })?;
+
+        let mut folders: Vec<&str> = listing
+            .iter()
+            .filter_map(|path| {
+                let (folder, file) = path.rsplit_once('/')?;
+
+                MANIFEST_NAMES.contains(&file).then_some(folder)
+            })
+            .filter(|folder| manifest::key_matches(&pattern, folder))
+            .collect();
+
+        folders.sort_unstable();
+        folders.dedup();
+
+        Ok(folders
+            .into_iter()
+            .map(|folder| {
+                let place = format!("{}/{}/{folder}", found.at.owner, found.at.repo);
+
+                match &found.asked {
+                    Some(asked) => format!("{place}@{asked}"),
+                    None => place,
+                }
+            })
+            .collect())
+    }
+
+    /// Where a source is on GitHub, owner/name with its folder after it, and the ref it is asked at, None for the default
+    /// branch: where the folders a list there names are, each then fetched at that ref, and so from the same commit.
+    pub fn place(
+        &mut self,
+        source: &str,
+        reference: Option<&str>,
+    ) -> Result<(String, Option<String>), DownloadError> {
+        let found = self.locate(source, reference)?;
+
+        Ok((found.at.place(), found.asked))
     }
 
     /// Every file path in the repository, from the GitHub API, or why there is no such list.
@@ -905,20 +1209,23 @@ impl Client {
         source: &str,
         reference: Option<&str>,
     ) -> Result<(Vec<u8>, String), DownloadError> {
-        let (owner, repo, named_ref) = split_ref(source)?;
-        let asked = one_ref(source, named_ref, reference)?;
-        let commit = self.resolve(&owner, &repo, asked.as_deref());
-        let found = commit
-            .or_else(|| asked.clone())
-            .unwrap_or_else(|| DEFAULT_REF.to_string());
+        let found = self.locate(source, reference)?;
 
-        self.manifest_of(&owner, &repo, &found, asked.as_deref())
+        refuse_pattern(source, &found.at)?;
+
+        self.manifest_of(&found.at, &found.reference, found.asked.as_deref())
     }
 
     /// The version of a library on GitHub, without fetching the library: what its file says, or the @version tag of its
     /// first header when the file says none. None when GitHub cannot say.
     pub fn newest_version(&mut self, source: &str) -> Option<String> {
-        let (raw, name) = self.peek(source, None).ok()?;
+        let found = self.locate(source, None).ok()?;
+
+        refuse_pattern(source, &found.at).ok()?;
+
+        let (raw, name) = self
+            .manifest_of(&found.at, &found.reference, found.asked.as_deref())
+            .ok()?;
         let text = String::from_utf8(raw).ok()?;
         let (text, _) = new_form(&name, &text).ok()?;
         let node = manifest::parse(&text).ok()?;
@@ -946,11 +1253,14 @@ impl Client {
             .filter(|path| !path.is_empty() && !is_pattern(path));
 
         first.and_then(|path| {
-            let (owner, repo, named_ref) = split_ref(source).ok()?;
-            let asked = one_ref(source, named_ref, None).ok()?;
-            let commit = self.resolve(&owner, &repo, asked.as_deref());
-            let reference = commit.or(asked).unwrap_or_else(|| DEFAULT_REF.to_string());
-            let data = self.fetch_file(&owner, &repo, &reference, &path).ok()?;
+            let data = self
+                .fetch_file(
+                    &found.at.owner,
+                    &found.at.repo,
+                    &found.reference,
+                    &found.at.path(&path),
+                )
+                .ok()?;
 
             manifest::version_in(&String::from_utf8_lossy(&data))
         })
@@ -969,14 +1279,16 @@ impl Client {
         reference: Option<&str>,
         carried: Option<&[u8]>,
     ) -> Result<PathBuf, DownloadError> {
-        let (owner, repo, named_ref) = split_ref(source)?;
-        let asked = one_ref(source, named_ref, reference)?;
+        let found = self.locate(source, reference)?;
+
+        refuse_pattern(source, &found.at)?;
+
         let root = new_staging().map_err(|error| {
             DownloadError::new(format!("Could not make a temporary folder: {error}"))
         })?;
 
         // Half a library is of no use, and nobody else knows this folder exists, since it was never returned.
-        if let Err(error) = self.fill(&owner, &repo, asked.as_deref(), &root, carried) {
+        if let Err(error) = self.fill(&found, &root, carried) {
             cleanup(&root);
             return Err(error);
         }
@@ -984,35 +1296,36 @@ impl Client {
         Ok(root)
     }
 
-    /// Download the manifest, then every file it lists, into root.
+    /// Download the manifest, then every file it lists, into root. A library in a folder of its repository is fetched
+    /// from that folder, and lands in root as it would at the top of a repository of its own.
     fn fill(
         &mut self,
-        owner: &str,
-        repo: &str,
-        asked: Option<&str>,
+        found: &Located,
         root: &Path,
         carried: Option<&[u8]>,
     ) -> Result<(), DownloadError> {
-        let commit = self.resolve(owner, repo, asked);
+        let Located {
+            at,
+            asked,
+            commit,
+            reference,
+        } = found;
+        let (owner, repo) = (at.owner.as_str(), at.repo.as_str());
+        let place = at.place();
 
-        // Every file then comes from the one commit the ref was when this began, or, when nobody could say which that
-        // was, from the ref itself.
-        let reference = commit
-            .clone()
-            .or_else(|| asked.map(str::to_string))
-            .unwrap_or_else(|| DEFAULT_REF.to_string());
-
+        // Every file comes from the one commit the ref was when this began, or, when nobody could say which that was,
+        // from the ref itself.
         let (raw, name) = match carried {
             // A file written for lib-installer is carried under its old name until a new one replaces it.
             Some(carried) => (carried.to_vec(), carried_name(carried)),
-            None => self.manifest_of(owner, repo, &reference, asked)?,
+            None => self.manifest_of(at, reference, asked.as_deref())?,
         };
 
         write_under(root, &name, &raw)?;
 
         let mut origin = Map::new();
         origin.insert("kind".to_string(), json!("github"));
-        origin.insert("source".to_string(), json!(format!("{owner}/{repo}")));
+        origin.insert("source".to_string(), json!(place));
         origin.insert("ref".to_string(), json!(asked));
         origin.insert("commit".to_string(), json!(commit));
         origin.insert(
@@ -1026,9 +1339,7 @@ impl Client {
         self.origins.insert(paths::resolve(root), origin);
 
         let unreadable = |why: String| {
-            DownloadError::new(format!(
-                "{owner}/{repo} has a {name} that cannot be read: {why}"
-            ))
+            DownloadError::new(format!("{place} has a {name} that cannot be read: {why}"))
         };
         let text = String::from_utf8(raw.clone()).map_err(|error| unreadable(error.to_string()))?;
         let (text, _) =
@@ -1042,30 +1353,14 @@ impl Client {
 
         let entries = listed_entries(data);
 
-        // The extras the manifest names, or the two every library may carry when it names none. All are optional: a
-        // repository may lack any of them.
-        let named: Vec<String> = data
-            .given("extras")
-            .and_then(Node::as_list)
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|item| match item.as_map() {
-                Some(map) => map
-                    .given("from")
-                    .or_else(|| map.given("to"))
-                    .or_else(|| map.given("root"))
-                    .map(Node::text),
-                None => Some(item.text()),
-            })
-            .collect();
+        // The extras the manifest names, or the two every library may carry when it names none, of each of its variants.
+        // All are optional: a repository may lack any of them.
+        let forms = forms_of(data);
+        let named: Vec<String> = forms.iter().flat_map(extras_named).collect();
+        let by_default = forms.iter().any(|form| extras_named(form).is_empty());
         let default_extras = ["LICENSE.md".to_string(), "NOTICE".to_string()];
-        let optional = |entry: &str| {
-            if named.is_empty() {
-                default_extras.iter().any(|item| item == entry)
-            } else {
-                named.iter().any(|item| item == entry)
-            }
-        };
+        let quiet = |entry: &str| by_default && default_extras.iter().any(|item| item == entry);
+        let optional = |entry: &str| named.iter().any(|item| item == entry) || quiet(entry);
 
         // The version file, which libNIMA writes, so a repository that has no copy of it yet is fine.
         let version_file = data
@@ -1079,7 +1374,7 @@ impl Client {
         for entry in &entries {
             if let Some(reason) = unsafe_path(entry) {
                 return Err(DownloadError::new(format!(
-                    "{owner}/{repo} lists {} in its {name}, a file outside the library, which is never fetched: {reason}. \
+                    "{place} lists {} in its {name}, a file outside the library, which is never fetched: {reason}. \
                      Nothing was changed.",
                     crate::yaml::quoted(entry)
                 )));
@@ -1087,11 +1382,13 @@ impl Client {
         }
 
         // One listing of the repository, and only when something actually needs it: a wildcard, now, or a plain path
-        // that turns out to be a folder, below. Asked for once, and kept, with why there is none when there is none.
-        let mut listing = entries
-            .iter()
-            .any(|entry| is_pattern(entry))
-            .then(|| self.tree(owner, repo, &reference));
+        // that turns out to be a folder, below. Asked for once, and kept, with why there is none when there is none. A
+        // library in a folder of the repository sees what is below its folder, from it.
+        let listed = || {
+            self.tree(owner, repo, reference)
+                .map(|known| below(known, at.folder.as_deref()))
+        };
+        let mut listing = entries.iter().any(|entry| is_pattern(entry)).then(listed);
 
         let mut wanted: Vec<(String, String)> = Vec::new();
 
@@ -1109,28 +1406,26 @@ impl Client {
         for (path, entry) in &wanted {
             let clean = paths::clean_posix(path);
 
-            match self.fetch_file(owner, repo, &reference, &clean) {
+            match self.fetch_file(owner, repo, reference, &at.path(&clean)) {
                 Ok(data) => write_under(root, &clean, &data)?,
                 Err(error) => {
                     // LICENSE.md or NOTICE, which most libraries do not have. No folder, and not worth a call to the
                     // API, which allows 60 an hour without a token.
-                    if (named.is_empty() && optional(entry)) || is_version_file(entry) {
+                    if quiet(entry) || is_version_file(entry) {
                         continue;
                     }
 
                     // A plain path that is not a file may be a folder, which only the repository listing can resolve.
                     // An extra may be one too, such as doc, so it is looked for there before it is passed over. The
                     // listing is asked for once, however many entries need it.
-                    let found = match listing
-                        .get_or_insert_with(|| self.tree(owner, repo, &reference))
-                    {
+                    let found = match listing.get_or_insert_with(listed) {
                         Ok(known) => expand_known(entry, known),
                         // Nobody can then say whether it is a folder or not there at all. Passed over, a folder of
                         // tools went missing without a word, and the step that runs one failed after the install.
                         Err(why) => {
                             return Err(DownloadError::new(format!(
-                                "{owner}/{repo} lists {} in its {name}, which is no file there, and GitHub's list of \
-                                 the repository's files, which says what a folder holds, could not be had: {why}.",
+                                "{place} lists {} in its {name}, which is no file there, and GitHub's list of the \
+                                 repository's files, which says what a folder holds, could not be had: {why}.",
                                 crate::yaml::quoted(entry)
                             )));
                         }
@@ -1146,7 +1441,7 @@ impl Client {
                     }
 
                     for extra in found {
-                        let data = self.fetch_file(owner, repo, &reference, &extra)?;
+                        let data = self.fetch_file(owner, repo, reference, &at.path(&extra))?;
                         write_under(root, &extra, &data)?;
                     }
                 }
@@ -1435,6 +1730,50 @@ mod tests {
 
         assert!(split_ref("").is_err());
         assert!(split_ref("https://github.com/x").is_err());
+    }
+
+    #[test]
+    fn a_folder_of_a_repository_is_read_after_owner_and_name() {
+        let found = address("someone/mono/libs/core@feature/x").unwrap();
+
+        assert_eq!(
+            (found.owner.as_str(), found.repo.as_str()),
+            ("someone", "mono")
+        );
+        assert_eq!(found.folder.as_deref(), Some("libs/core"));
+        assert_eq!(found.reference.as_deref(), Some("feature/x"));
+        assert_eq!(found.place(), "someone/mono/libs/core");
+        assert_eq!(found.path("libnima.yml"), "libs/core/libnima.yml");
+        assert_eq!(
+            address("someone/mono/./core/").unwrap().folder.as_deref(),
+            Some("core")
+        );
+        assert_eq!(address("someone/mono").unwrap().folder, None);
+        assert_eq!(split_of("someone/mono/core").1, "mono");
+
+        // A browser's address of a folder: which part is the ref only GitHub can say, so it is told apart once asked.
+        let tree = address("https://github.com/someone/mono/tree/main/core").unwrap();
+        assert_eq!(tree.reference.as_deref(), Some("main/core"));
+        assert!(tree.tree && tree.folder.is_none());
+
+        let error = address("someone/mono/../x").unwrap_err().message;
+        assert!(error.contains("outside the repository"), "{error}");
+    }
+
+    #[test]
+    fn a_listing_is_seen_from_the_folder_of_the_library() {
+        let listing = vec![
+            "core/libnima.yml".to_string(),
+            "core/src/core.h".to_string(),
+            "core-two/libnima.yml".to_string(),
+            "README.md".to_string(),
+        ];
+
+        assert_eq!(
+            below(listing.clone(), Some("core")),
+            ["libnima.yml", "src/core.h"]
+        );
+        assert_eq!(below(listing.clone(), None), listing);
     }
 
     #[test]

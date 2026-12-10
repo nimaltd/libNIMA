@@ -84,6 +84,8 @@ libNIMA reads your project and says which file told it. When that is wrong, say 
 | Install or update a library from GitHub | `libnima owner/example` |
 | One release of it, a branch or a commit | `libnima owner/example@v2.0.0`, or `--ref v2.0.0` |
 | By its GitHub address | `libnima https://github.com/owner/example` |
+| One of several libraries in a repository, by its folder | `libnima owner/repo/folder`, or its `/tree/main/folder` address |
+| Pick from the libraries a repository's `libnima.yml` lists | `libnima owner/repo`, or its folder |
 | From a downloaded zip, or a folder | `libnima D:/Downloads/example-main.zip` |
 | Several at once | `libnima owner/example owner/other` |
 | Check a library against this project, and write nothing | `libnima owner/example --check` |
@@ -92,6 +94,7 @@ libNIMA reads your project and says which file told it. When that is wrong, say 
 | Into a folder you choose, without the question | `libnima owner/example --dir Libs/example` |
 | Into a project you are not running from | `libnima owner/example --project D:/Work/MyBoard` |
 | Take an option of the library, or leave it out | `--with littlefs`, `--without littlefs` |
+| Take a variant of a library made for several chips, or change it | `--variant nrf54l15` |
 | Run a step of the library, or leave it unrun | `--run make-key`, `--no-run make-key` |
 | Answer every question with the answer offered, for a script | `--yes` |
 | STM32: register with one IDE only | `--ide cubeide`, of `cmake`, `cubeide`, `keil`, `iar` and `makefile` |

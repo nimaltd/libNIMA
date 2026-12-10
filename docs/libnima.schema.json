@@ -163,7 +163,7 @@
                       "number",
                       "boolean"
                     ],
-                    "description": "Where it comes from, owner/name or owner/name@ref."
+                    "description": "Where it comes from: owner/name or owner/name@ref, owner/name/folder for a folder of the repository, or ../folder beside this library, where * and ? in a folder's name take any of several."
                   },
                   "manifest": {
                     "type": [
@@ -187,13 +187,13 @@
                       "number",
                       "boolean"
                     ],
-                    "description": "Its name in the project, when that is not the repository's."
+                    "description": "Its name in the project, when that is not the repository's or the folder's, and always with a * or ? in the folder's name."
                   }
                 }
               }
             ]
           },
-          "description": "Other libraries, installed first when missing: osal >= 1.0.0, owner/lib or owner/lib@v1.2.0. A library from that repository counts, whatever its name. A ref is only where a missing one is fetched from, and sets no minimum: owner/lib@v1.2.0 >= 1.2.0 does."
+          "description": "Other libraries, installed first when missing: osal >= 1.0.0, owner/lib or owner/lib@v1.2.0, a folder of a repository, owner/repo/lib, or a folder beside this library, ../lib, where * and ? in a folder's name take any of several: ../core-*. A library from that repository or folder counts, whatever its name. A ref is only where a missing one is fetched from, and sets no minimum: owner/lib@v1.2.0 >= 1.2.0 does."
         },
         "peripherals": {
           "type": "array",
@@ -397,7 +397,7 @@
                         "number",
                         "boolean"
                       ],
-                      "description": "Where it comes from, owner/name or owner/name@ref."
+                      "description": "Where it comes from: owner/name or owner/name@ref, owner/name/folder for a folder of the repository, or ../folder beside this library, where * and ? in a folder's name take any of several."
                     },
                     "manifest": {
                       "type": [
@@ -421,7 +421,7 @@
                         "number",
                         "boolean"
                       ],
-                      "description": "Its name in the project, when that is not the repository's."
+                      "description": "Its name in the project, when that is not the repository's or the folder's, and always with a * or ? in the folder's name."
                     }
                   }
                 }
@@ -871,6 +871,81 @@
         ]
       },
       "description": "Copied as they are, never compiled. LICENSE.md and NOTICE when it names none."
+    },
+    "variants": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "number",
+              "boolean"
+            ],
+            "description": "What the question about it shows."
+          },
+          "license": {
+            "$ref": "#/properties/license"
+          },
+          "platform": {
+            "$ref": "#/properties/platform"
+          },
+          "kind": {
+            "$ref": "#/properties/kind"
+          },
+          "category": {
+            "$ref": "#/properties/category"
+          },
+          "provides": {
+            "$ref": "#/properties/provides"
+          },
+          "requires": {
+            "$ref": "#/properties/requires"
+          },
+          "headers": {
+            "$ref": "#/properties/headers"
+          },
+          "sources": {
+            "$ref": "#/properties/sources"
+          },
+          "include_dirs": {
+            "$ref": "#/properties/include_dirs"
+          },
+          "defines": {
+            "$ref": "#/properties/defines"
+          },
+          "options": {
+            "$ref": "#/properties/options"
+          },
+          "once": {
+            "$ref": "#/properties/once"
+          },
+          "extras": {
+            "$ref": "#/properties/extras"
+          },
+          "run": {
+            "$ref": "#/properties/run"
+          },
+          "stm32": {
+            "$ref": "#/properties/stm32"
+          },
+          "zephyr": {
+            "$ref": "#/properties/zephyr"
+          },
+          "esp32": {
+            "$ref": "#/properties/esp32"
+          },
+          "arduino": {
+            "$ref": "#/properties/arduino"
+          },
+          "pio": {
+            "$ref": "#/properties/pio"
+          }
+        }
+      },
+      "description": "Versions of it, one for each chip or board, of which one goes in. Each name is what is typed after --variant, and what it gives is added to the top of the file."
     },
     "run": {
       "type": "array",
@@ -1869,26 +1944,59 @@
         }
       },
       "description": "What only a PlatformIO project reads."
+    },
+    "libraries": {
+      "description": "The libraries of this repository, for libnima given it to ask which of them to install: ./ and a folder below this file's, * and ? in a folder's name taking every folder they match, or another repository on GitHub, such as owner/repo or owner/repo/folder. A file with libraries is a list, and gives description and requires.libnima besides.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string"
+      }
     }
   },
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://raw.githubusercontent.com/nimaltd/libNIMA/main/docs/libnima.schema.json",
   "title": "libnima.yml",
-  "description": "What a library is and what goes where when it is installed. See docs/FORMAT.md.",
-  "required": [
-    "name",
-    "platform"
-  ],
-  "anyOf": [
-    {
-      "required": [
-        "headers"
+  "description": "What a library is and what goes where when it is installed, or at the top of a repository of several, the list of them. See docs/FORMAT.md.",
+  "if": {
+    "required": [
+      "libraries"
+    ]
+  },
+  "then": {
+    "propertyNames": {
+      "enum": [
+        "libraries",
+        "description",
+        "requires"
       ]
     },
-    {
-      "required": [
-        "sources"
-      ]
+    "properties": {
+      "requires": {
+        "propertyNames": {
+          "enum": [
+            "libnima"
+          ]
+        }
+      }
     }
-  ]
+  },
+  "else": {
+    "required": [
+      "name",
+      "platform"
+    ],
+    "anyOf": [
+      {
+        "required": [
+          "headers"
+        ]
+      },
+      {
+        "required": [
+          "sources"
+        ]
+      }
+    ]
+  }
 }

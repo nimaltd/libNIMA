@@ -5,10 +5,12 @@
 //! ```text
 //! libnima owner/example                      GitHub, by owner and name
 //! libnima example                            GitHub, owner nimaltd
+//! libnima owner/repo/folder                  GitHub, a folder of a repository of several libraries
 //! libnima https://github.com/owner/example   GitHub, by address
 //! libnima D:/Downloads/example-main.zip      the zip GitHub hands out
 //! libnima D:/Downloads/example-main          a folder anywhere on disk
 //! libnima example                            a folder already in the project
+//! libnima owner/repo                         a list of libraries at its top, which asks which of them, see list.rs
 //! ```
 //!
 //! A path that exists always wins over a name, so a folder called "example" in the project is used as it is and never
@@ -39,9 +41,11 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use crate::check;
+use crate::choose;
 use crate::detect;
 use crate::download::{self, Client, DownloadError};
 use crate::installer::{self, Held, InstallError, InstallResult, Others, Prepared, Removal};
+use crate::list;
 use crate::manifest::{self, Dependency, MANIFEST_NAME, Manifest, version_tuple};
 use crate::paths;
 use crate::platform::{Platform, PlatformArgs, arduino, target_of};
@@ -57,7 +61,8 @@ static DRIVE: LazyLock<Regex> =
 /// What a run was asked to do.
 #[derive(Debug, Clone, Default)]
 pub struct Request {
-    /// What to install: a name like owner/example, a GitHub URL, a downloaded .zip, or a folder.
+    /// What to install: a name like owner/example, owner/repo/folder for one in a folder of a repository, a GitHub URL, a
+    /// downloaded .zip, or a folder.
     pub libraries: Vec<String>,
     pub reference: Option<String>,
     /// The folder of the project to install one library into.
@@ -66,6 +71,9 @@ pub struct Request {
     pub folders: Vec<(String, String)>,
     pub with_options: Vec<String>,
     pub without_options: Vec<String>,
+    /// The variant to take of a library that comes in several, for each chip or board, by its name, whichever library of
+    /// the run it is.
+    pub variants: Vec<String>,
     pub project: Option<PathBuf>,
     pub run_on: Vec<String>,
     pub run_off: Vec<String>,
@@ -123,7 +131,7 @@ struct Step {
 }
 
 /// A library that cannot be had. Raised before anything is installed.
-struct PlanError(String);
+pub(crate) struct PlanError(pub(crate) String);
 
 impl From<DownloadError> for PlanError {
     fn from(error: DownloadError) -> PlanError {
@@ -139,7 +147,9 @@ fn show(path: &Path, root: &Path) -> String {
 /// Whether the argument can only be a path, never a library name.
 ///
 /// A path that does not exist is then reported as missing, rather than sent to GitHub, where a mistyped
-/// D:/Downloads/example.zip would come back as a baffling "repository not found" for an owner called "D:".
+/// D:/Downloads/example.zip would come back as a baffling "repository not found" for an owner called "D:". owner/name/
+/// folder is a folder of a repository, so a/b/c that is not here is asked of GitHub, and said to be in neither place when
+/// GitHub has none either, see nor_here().
 pub fn looks_like_path(text: &str) -> bool {
     // A ref after an @ is a branch, and a branch can hold a slash: feature/x.
     let name = text.split('@').next().unwrap_or(text);
@@ -148,13 +158,25 @@ pub fn looks_like_path(text: &str) -> bool {
         || name.contains('\\')
         || text.starts_with(['.', '/', '~'])
         || DRIVE.is_match(text)
-        || (!text.starts_with("http://")
-            && !text.starts_with("https://")
-            && name.matches('/').count() > 1)
+}
+
+/// What GitHub said of a library it does not have, with a word for one that could have been a folder on this computer,
+/// as a/b/c can, which is not here either.
+fn nor_here(given: &str, error: DownloadError) -> DownloadError {
+    let name = given.split('@').next().unwrap_or(given);
+
+    if error.not_found && !is_url(given) && name.matches('/').count() > 1 {
+        return DownloadError {
+            message: format!("{}\nNor is there a folder {given} here.", error.message),
+            not_found: true,
+        };
+    }
+
+    error
 }
 
 /// A path as a shell reads a leading ~.
-fn expand_user(given: &str) -> PathBuf {
+pub(crate) fn expand_user(given: &str) -> PathBuf {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
 
     match (
@@ -170,14 +192,14 @@ fn expand_user(given: &str) -> PathBuf {
 
 /// What is on disk at a path.
 #[derive(PartialEq)]
-enum Kind {
+pub(crate) enum Kind {
     Zip,
     File,
     Folder,
     Nothing,
 }
 
-fn kind_of(path: &Path) -> Kind {
+pub(crate) fn kind_of(path: &Path) -> Kind {
     if path.is_dir() {
         Kind::Folder
     } else if path.is_file() {
@@ -203,7 +225,7 @@ const NOT_A_ZIP: &str = "is not a .zip. Give the zip GitHub offers under Code, D
 
 /// The parsed manifest of a library named in a run, read before anything else for the platform it names: from a zip
 /// without unpacking it, from a folder, or from GitHub, where the fetch that follows asks nothing twice.
-fn peek(
+pub(crate) fn peek(
     given: &str,
     reference: Option<&str>,
     client: &mut Client,
@@ -235,7 +257,11 @@ fn peek(
             Kind::Nothing if looks_like_path(given) => {
                 return Err(PlanError(format!("{given} does not exist.")));
             }
-            Kind::Nothing => Some(client.peek(given, reference)?),
+            Kind::Nothing => Some(
+                client
+                    .peek(given, reference)
+                    .map_err(|error| nor_here(given, error))?,
+            ),
         }
     };
 
@@ -294,7 +320,40 @@ fn names_of(platforms: &[Platform]) -> String {
         .join(", ")
 }
 
-/// The platform of this run.
+/// What a library named in the run says of its platform, put in `said` with its name. False once the reason it cannot be
+/// read is shown.
+fn platform_said(
+    given: &str,
+    data: &crate::yaml::Mapping,
+    said: &mut Vec<(String, Vec<Platform>)>,
+    ui: &mut dyn Ui,
+) -> bool {
+    // Before the platform: one this libNIMA does not know may be one a newer libNIMA has, and the way forward is to
+    // update, not to name another platform.
+    if let Err(error) = manifest::check_version(data) {
+        ui.error(&format!("{given}: {}", error.message));
+        return false;
+    }
+
+    match manifest::platforms_of(data) {
+        Ok(Some(platforms)) => {
+            let name = data
+                .given("name")
+                .map_or_else(|| given.to_string(), crate::yaml::Node::text);
+
+            said.push((name, platforms));
+            true
+        }
+        Ok(None) => true,
+        Err(error) => {
+            ui.error(&format!("{given}: {}", error.message));
+            false
+        }
+    }
+}
+
+/// The platform of this run, and the libraries it installs: those named, a list of libraries among them in place of the
+/// ones picked of it.
 ///
 /// --platform when it is given. Otherwise the one the libraries named in the run give in their libnima.yml, and of those,
 /// when they name several, the one this project's record or its own files say. A library for one platform is refused in a
@@ -304,7 +363,7 @@ pub(crate) fn choose_platform(
     folder: &Path,
     client: &mut Client,
     ui: &mut dyn Ui,
-) -> Option<Platform> {
+) -> Option<(Platform, Vec<String>)> {
     let names = names_of(&Platform::ALL);
     let recorded = record::recorded_platform(folder);
 
@@ -328,15 +387,17 @@ pub(crate) fn choose_platform(
             ));
         }
 
-        return found;
+        return found.map(|platform| (platform, request.libraries.clone()));
     }
 
     let detection = detect::detect(folder);
+    let reference = request.reference.as_deref();
 
     let mut said: Vec<(String, Vec<Platform>)> = Vec::new();
+    let mut libraries: Vec<String> = Vec::new();
 
     for given in &request.libraries {
-        let node = match peek(given, request.reference.as_deref(), client) {
+        let node = match peek(given, reference, client) {
             Ok(node) => node,
             Err(PlanError(message)) => {
                 ui.error(&message);
@@ -346,25 +407,36 @@ pub(crate) fn choose_platform(
 
         let data = node.as_map().expect("parse() gives a mapping");
 
-        // Before the platform: one this libNIMA does not know may be one a newer libNIMA has, and the way forward is to
-        // update, not to name another platform.
-        if let Err(error) = manifest::check_version(data) {
-            ui.error(&format!("{given}: {}", error.message));
-            return None;
-        }
-
-        match manifest::platforms_of(data) {
-            Ok(Some(platforms)) => {
-                let name = data
-                    .given("name")
-                    .map_or_else(|| given.clone(), crate::yaml::Node::text);
-                said.push((name, platforms));
-            }
-            Ok(None) => {}
-            Err(error) => {
-                ui.error(&format!("{given}: {}", error.message));
+        if !manifest::is_list(data) {
+            if !platform_said(given, data, &mut said, ui) {
                 return None;
             }
+
+            libraries.push(given.clone());
+            continue;
+        }
+
+        // A list of libraries, as the top of a repository of several has: the ones picked of it go on in its place, each as
+        // if it had been named.
+        for picked in list::picked_from(given, reference, data, client, ui)? {
+            let node = match peek(&picked, reference, client) {
+                Ok(node) => node,
+                Err(PlanError(message)) => {
+                    ui.error(&message);
+                    return None;
+                }
+            };
+
+            if !platform_said(
+                &picked,
+                node.as_map().expect("parse() gives a mapping"),
+                &mut said,
+                ui,
+            ) {
+                return None;
+            }
+
+            libraries.push(picked);
         }
     }
 
@@ -380,11 +452,11 @@ pub(crate) fn choose_platform(
             }
         }
 
-        return Some(given);
+        return Some((given, libraries));
     }
 
     if said.is_empty() {
-        let what = request.libraries.join(" and ");
+        let what = libraries.join(" and ");
         let hint = match recorded {
             Some(recorded) => format!(
                 "This project's record says {0}, so add --platform {0}.",
@@ -470,7 +542,7 @@ pub(crate) fn choose_platform(
         return None;
     }
 
-    Some(chosen)
+    Some((chosen, libraries))
 }
 
 /// An option given for another platform's projects is refused rather than quietly ignored.
@@ -525,6 +597,10 @@ pub struct Session<'a> {
     /// The options --with and --without name, for a library that comes in as a requirement as much as one named.
     turn_on: Vec<String>,
     turn_off: Vec<String>,
+    /// The variants --variant names, for a library that comes in as a requirement as much as one named.
+    variants: Vec<String>,
+    /// A look at a library, which asks nothing: one that comes in several variants, with none to take, is read with each.
+    pub(crate) looking: bool,
     ui: &'a mut dyn Ui,
 }
 
@@ -593,6 +669,8 @@ impl<'a> Session<'a> {
             choices: StepChoices::default(),
             turn_on: Vec::new(),
             turn_off: Vec::new(),
+            variants: Vec::new(),
+            looking: false,
             ui,
         })
     }
@@ -608,6 +686,20 @@ impl<'a> Session<'a> {
 
     /// A library folder on disk: converted where it stands, or copied in.
     fn stage_folder(&mut self, folder: &Path) -> Source {
+        let source = self.folder_source(folder);
+
+        if !source.in_place {
+            self.ui.say(report::note(format!(
+                "Reading {} ...",
+                paths::posix(&paths::resolve(folder))
+            )));
+        }
+
+        source
+    }
+
+    /// A library folder on disk as a source, in place when it is in the project, and nothing said.
+    fn folder_source(&self, folder: &Path) -> Source {
         let folder = paths::resolve(folder);
         let root = download::find_root(&folder).unwrap_or_else(|| folder.clone());
         let mut source = Source::new(root.clone());
@@ -618,11 +710,6 @@ impl<'a> Session<'a> {
             source.project_root = root.parent().map(Path::to_path_buf);
         } else if paths::within(&root, &self.project_root) {
             source.in_place = true;
-        } else {
-            self.ui.say(report::note(format!(
-                "Reading {} ...",
-                paths::posix(&folder)
-            )));
         }
 
         source
@@ -675,7 +762,11 @@ impl<'a> Session<'a> {
 
         self.ui.say(report::note(format!("Fetching {given} ...")));
 
-        match self.client.fetch(given, reference, None) {
+        match self
+            .client
+            .fetch(given, reference, None)
+            .map_err(|error| nor_here(given, error))
+        {
             Ok(staged) => {
                 self.staged.push(staged.clone());
 
@@ -692,9 +783,134 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// Which variant of the library in `root` this install takes, when it comes in several: the one --variant names, the one
+    /// the project has, as its record in `record_root` says, the only one, or the one the user picks. None for a library
+    /// that comes in none, and for a file that cannot be read, which reading it says. With several and nobody to pick, the
+    /// reason it cannot go in, since one taken at random could be for another chip.
+    fn variant_for(&mut self, root: &Path, record_root: &Path) -> Result<Option<String>, String> {
+        let Ok((name, offered)) = manifest::variants_at(root) else {
+            return Ok(None);
+        };
+
+        if offered.is_empty() {
+            return Ok(None);
+        }
+
+        let names: Vec<&str> = offered
+            .iter()
+            .map(|variant| variant.name.as_str())
+            .collect();
+        let given: Vec<&String> = self
+            .variants
+            .iter()
+            .filter(|given| names.contains(&given.as_str()))
+            .collect();
+
+        if let [first, second, ..] = given.as_slice() {
+            return Err(format!(
+                "--variant gives {first} and {second}, both variants of {name}. Give one."
+            ));
+        }
+
+        let before = installed_libraries(record_root)
+            .get(&name)
+            .and_then(|entry| entry.get("variant"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        // How to change the one taken: --variant and another of them.
+        let change = |taken: &str| -> String {
+            let rest: Vec<&str> = names
+                .iter()
+                .copied()
+                .filter(|other| *other != taken)
+                .collect();
+
+            match rest.as_slice() {
+                [] => String::new(),
+                [one] => format!(" Change it with --variant {one}."),
+                _ => format!(" Change it with --variant and one of {}.", rest.join(", ")),
+            }
+        };
+
+        let (taken, said) = if let [given] = given.as_slice() {
+            (
+                given.to_string(),
+                format!("as asked with --variant {given}."),
+            )
+        } else if let Some(before) = before.as_deref().filter(|before| names.contains(before)) {
+            (before.to_string(), format!("as before.{}", change(before)))
+        } else {
+            if let Some(before) = &before {
+                self.ui.say(report::note(format!(
+                    "{name} has no variant {before} now, the one this project had."
+                )));
+            }
+
+            if let [only] = offered.as_slice() {
+                (only.name.clone(), "the only one it has.".to_string())
+            } else if self.looking {
+                return Ok(None);
+            } else {
+                let shown: Vec<String> = offered
+                    .iter()
+                    .map(|variant| match variant.description.as_str() {
+                        "" => variant.name.clone(),
+                        description => format!("{}: {description}", variant.name),
+                    })
+                    .collect();
+                let heading = format!("{name} comes in {} variants:", offered.len());
+
+                return match choose::ask(&heading, "Which one: ", &shown, false, self.ui) {
+                    Some(chosen) => Ok(shown
+                        .iter()
+                        .position(|item| *item == chosen[0])
+                        .map(|at| offered[at].name.clone())),
+                    None => {
+                        let listed: Vec<String> = offered
+                            .iter()
+                            .map(|variant| match variant.description.as_str() {
+                                "" => variant.name.clone(),
+                                description => format!("{}, {description}", variant.name),
+                            })
+                            .collect();
+
+                        Err(format!(
+                            "{name} comes in {} variants: {}. Give the one this project takes with --variant, such as \
+                             --variant {}.",
+                            offered.len(),
+                            listed.join("; "),
+                            offered[0].name
+                        ))
+                    }
+                };
+            }
+        };
+
+        self.ui
+            .say(report::note(format!("{name}: the variant {taken}, {said}")));
+
+        Ok(Some(taken))
+    }
+
     /// Read a source's libnima.yml. None when it was read, otherwise the exit code to stop with, the reason already shown.
     pub fn load(&mut self, source: &mut Source) -> Option<i32> {
-        match manifest::load(&source.root, Some(self.target.platform())) {
+        let record_root = source
+            .project_root
+            .clone()
+            .unwrap_or_else(|| self.project_root.clone());
+        let variant = match self.variant_for(&source.root, &record_root) {
+            Ok(variant) => variant,
+            Err(why) => {
+                self.ui.error(&why);
+                return Some(2);
+            }
+        };
+
+        match manifest::load_variant(
+            &source.root,
+            Some(self.target.platform()),
+            variant.as_deref(),
+        ) {
             Ok(mut library) => {
                 library.origin = if source.origin.is_empty() {
                     let mut origin = Map::new();
@@ -982,6 +1198,47 @@ impl<'a> Session<'a> {
             return Some(2);
         }
 
+        let offered = sorted(sources.iter().flat_map(|source| {
+            source
+                .library()
+                .variants
+                .iter()
+                .map(|variant| variant.name.clone())
+        }));
+        let unknown = sorted(
+            request
+                .variants
+                .iter()
+                .filter(|name| !offered.contains(name))
+                .cloned(),
+        );
+
+        if !unknown.is_empty() {
+            let has: Vec<String> = sources
+                .iter()
+                .filter(|source| !source.library().variants.is_empty())
+                .map(|source| {
+                    let library = source.library();
+                    let names: Vec<&str> = library
+                        .variants
+                        .iter()
+                        .map(|variant| variant.name.as_str())
+                        .collect();
+
+                    format!("{} has {}", library.name, names.join(", "))
+                })
+                .collect();
+            let has = if has.is_empty() {
+                "No library of this run comes in variants.".to_string()
+            } else {
+                format!("{}.", has.join("; "))
+            };
+
+            self.ui
+                .error(&format!("No variant called {}. {has}", unknown.join(", ")));
+            return Some(2);
+        }
+
         let offered = sorted(
             sources
                 .iter()
@@ -1011,36 +1268,83 @@ impl<'a> Session<'a> {
         None
     }
 
-    /// Download a library another one needs, from GitHub.
+    /// Get a library another one needs: from the repository on GitHub it names, or for a folder beside the library that
+    /// needs it, ../core, from where that library came from: its repository, at the same commit, or the disk.
     ///
-    /// At the ref the needing library names, or the default branch. A library with no libnima.yml of its own comes with the
-    /// one the needing library carries for it. An error when it cannot be had, saying how to get it without the internet,
-    /// since a missing connection is the usual reason.
-    ///
-    /// `have` is the version in the project when there is one, too old: what is said names it, as an update and not an
-    /// install. The zips the advice names are named as GitHub's Download ZIP names them, after the repositories.
+    /// `installed` is where the one in the project came from, as its record says, when there is one, too old: of the
+    /// folders a * or ? finds, that one is taken without a question, never another board's.
     fn fetch_dependency(
         &mut self,
         dependency: &Dependency,
         needed_by: &str,
-        needer_root: &Path,
-        needer_repository: &str,
+        needer: &Needer,
         have: Option<&str>,
+        installed: Option<&Map<String, Value>>,
     ) -> Result<Source, PlanError> {
+        let place = if dependency.is_local() {
+            beside(dependency, &needer.root, &needer.origin)
+                .map_err(|why| PlanError(format!("{needed_by} needs {dependency}, and {why}.")))?
+        } else {
+            Place::Github(dependency.fetch())
+        };
+
+        match place {
+            Place::Disk(path) => {
+                self.read_dependency(dependency, needed_by, needer, &path, have, installed)
+            }
+            Place::Github(source) => {
+                self.download_dependency(dependency, needed_by, needer, &source, have, installed)
+            }
+        }
+    }
+
+    /// Download a library another one needs, from GitHub.
+    ///
+    /// At the ref the needing library names, or the default branch. A library with no libnima.yml of its own comes with the
+    /// one the needing library carries for it. Of the folders a * or ? finds, the only library, or the one the user picks.
+    /// An error when it cannot be had, saying how to get it without the internet, since a missing connection is the usual
+    /// reason.
+    ///
+    /// `have` is the version in the project when there is one, too old: what is said names it, as an update and not an
+    /// install, and `installed` where it came from. The zips the advice names are named as GitHub's Download ZIP names
+    /// them, after the repositories.
+    fn download_dependency(
+        &mut self,
+        dependency: &Dependency,
+        needed_by: &str,
+        needer: &Needer,
+        source: &str,
+        have: Option<&str>,
+        installed: Option<&Map<String, Value>>,
+    ) -> Result<Source, PlanError> {
+        let source = if source.contains(['*', '?']) {
+            let found = self.client.candidates(source).map_err(|error| {
+                PlanError(format!(
+                    "{needed_by} needs {dependency}, from {source}: {}",
+                    error.message
+                ))
+            })?;
+            let came = installed.and_then(|origin| came_from(origin, &found, false));
+
+            self.pick(dependency, needed_by, source, &found, came)?
+        } else {
+            source.to_string()
+        };
+
         self.ui.say(report::note(match have {
             Some(have) => format!(
                 "{needed_by} needs {dependency}, newer than the {} {have} in this project. Fetching {} ...",
                 dependency.name,
-                dependency.fetch()
+                shown_source(&source)
             ),
             None => format!(
                 "{needed_by} needs {dependency}. Fetching {} ...",
-                dependency.fetch()
+                shown_source(&source)
             ),
         }));
 
         let carried = match &dependency.manifest {
-            Some(carried) => Some(std::fs::read(needer_root.join(carried)).map_err(|error| {
+            Some(carried) => Some(std::fs::read(needer.root.join(carried)).map_err(|error| {
                 PlanError(format!(
                     "{needed_by} carries a {MANIFEST_NAME} for {} at {carried}, and it cannot be read: {error}",
                     dependency.name
@@ -1051,7 +1355,7 @@ impl<'a> Session<'a> {
 
         let root = self
             .client
-            .fetch(&dependency.fetch(), None, carried.as_deref())
+            .fetch(&source, None, carried.as_deref())
             .map_err(|error| {
                 let what = match have {
                     Some(have) => format!(
@@ -1063,19 +1367,30 @@ impl<'a> Session<'a> {
                         "{needed_by} needs {dependency}, which is not in this project, and it could not be fetched"
                     ),
                 };
-
-                PlanError(format!(
-                    "{what}: {}\nWithout the internet, download {name} as well, and give both zips on one line:\n    \
-                     libnima {first} {second}",
-                    error.message,
-                    name = dependency.name,
-                    first = zip_name(needer_repository, None, needed_by),
-                    second = zip_name(
-                        &dependency.source,
-                        dependency.reference.as_deref(),
-                        &dependency.name
+                let advice = match download::address(&source)
+                    .ok()
+                    .and_then(|at| at.folder.clone().map(|folder| (at, folder)))
+                {
+                    // A folder of a repository: GitHub's zip is of the whole repository, so its folder is what is given.
+                    Some((at, folder)) => format!(
+                        "Without the internet, download {}/{} from GitHub, unpack it, and give its folder {folder} on \
+                         the same line.",
+                        at.owner, at.repo
                     ),
-                ))
+                    None => format!(
+                        "Without the internet, download {name} as well, and give both zips on one line:\n    \
+                         libnima {first} {second}",
+                        name = dependency.name,
+                        first = zip_name(&needer.repository, None, needed_by),
+                        second = zip_name(
+                            &dependency.source,
+                            dependency.reference.as_deref(),
+                            &dependency.name
+                        ),
+                    ),
+                };
+
+                PlanError(format!("{what}: {}\n{advice}", error.message))
             })?;
 
         self.staged.push(root.clone());
@@ -1084,17 +1399,156 @@ impl<'a> Session<'a> {
         source.staging = Some(root.clone());
         source.origin = self.client.origin(&root);
 
-        let mut library = manifest::load(&root, Some(self.target.platform())).map_err(|error| {
-            PlanError(format!(
-                "{}, which {needed_by} needs: {}",
-                dependency.name, error.message
-            ))
-        })?;
+        let variant = self.dependency_variant(&root, dependency, needed_by)?;
+        let mut library =
+            manifest::load_variant(&root, Some(self.target.platform()), variant.as_deref())
+                .map_err(|error| {
+                    PlanError(format!(
+                        "{}, which {needed_by} needs: {}",
+                        dependency.name, error.message
+                    ))
+                })?;
 
         library.origin = source.origin.clone();
         source.library = Some(library);
 
         Ok(source)
+    }
+
+    /// Read a library another one needs from a folder on disk beside that one's: the folder, or of those a * or ? finds,
+    /// the only library, the one the library in the project came from, or the one the user picks.
+    fn read_dependency(
+        &mut self,
+        dependency: &Dependency,
+        needed_by: &str,
+        needer: &Needer,
+        path: &str,
+        have: Option<&str>,
+        installed: Option<&Map<String, Value>>,
+    ) -> Result<Source, PlanError> {
+        let folder = if path.contains(['*', '?']) {
+            let own = paths::resolve(&needer.root);
+            let found: Vec<String> = folders_on_disk(path)
+                .iter()
+                .filter(|folder| !paths::same(&paths::resolve(folder), &own))
+                .map(|folder| paths::posix(folder))
+                .collect();
+            let came = installed.and_then(|origin| came_from(origin, &found, true));
+
+            PathBuf::from(self.pick(dependency, needed_by, path, &found, came)?)
+        } else {
+            PathBuf::from(path)
+        };
+        let shown = paths::posix(&folder);
+
+        if download::find_root(&folder).is_none() {
+            return Err(PlanError(if folder.is_dir() {
+                format!(
+                    "{needed_by} needs {dependency}, from {shown}, and that folder holds no {MANIFEST_NAME}."
+                )
+            } else {
+                format!(
+                    "{needed_by} needs {dependency}, from {shown}, and there is no such folder."
+                )
+            }));
+        }
+
+        self.ui.say(report::note(match have {
+            Some(have) => format!(
+                "{needed_by} needs {dependency}, newer than the {} {have} in this project. Reading {shown} ...",
+                dependency.name
+            ),
+            None => format!("{needed_by} needs {dependency}. Reading {shown} ..."),
+        }));
+
+        let mut source = self.folder_source(&folder);
+        let variant = self.dependency_variant(&source.root, dependency, needed_by)?;
+        let mut library = manifest::load_variant(
+            &source.root,
+            Some(self.target.platform()),
+            variant.as_deref(),
+        )
+        .map_err(|error| {
+            PlanError(format!(
+                "{}, which {needed_by} needs: {}",
+                dependency.name, error.message
+            ))
+        })?;
+        let mut origin = Map::new();
+
+        origin.insert("kind".to_string(), json!("folder"));
+        origin.insert("path".to_string(), json!(paths::posix(&source.root)));
+        library.origin = origin;
+        source.library = Some(library);
+
+        Ok(source)
+    }
+
+    /// The variant of a library another one needs, in `root`: as variant_for() settles it, against the record where what
+    /// other libraries need goes.
+    fn dependency_variant(
+        &mut self,
+        root: &Path,
+        dependency: &Dependency,
+        needed_by: &str,
+    ) -> Result<Option<String>, PlanError> {
+        let elsewhere = self.target.dependency_root(&self.project_root);
+
+        self.variant_for(root, &elsewhere).map_err(|why| {
+            PlanError(format!(
+                "{}, which {needed_by} needs: {why}",
+                dependency.name
+            ))
+        })
+    }
+
+    /// The one of the libraries a * or ? finds that this run takes: the only one, `came`, the one the library in the
+    /// project came from, or the one the user picks of several. With none, or with several and nobody to pick, an error
+    /// that names them, since one taken at random could be for another board.
+    fn pick(
+        &mut self,
+        dependency: &Dependency,
+        needed_by: &str,
+        pattern: &str,
+        found: &[String],
+        came: Option<String>,
+    ) -> Result<String, PlanError> {
+        match found {
+            [] => Err(PlanError(format!(
+                "{needed_by} needs {dependency}, from {pattern}, and no folder there holds a library."
+            ))),
+            [one] => Ok(one.clone()),
+            _ => {
+                // An update comes from where the one in the project came from: a core for the same board.
+                if let Some(came) = came {
+                    self.ui.say(report::note(format!(
+                        "{needed_by} needs {dependency}, and {} finds {} libraries: {}, where the {} in this project came \
+                         from, is taken.",
+                        shown_source(pattern),
+                        found.len(),
+                        shown_source(&came),
+                        dependency.name
+                    )));
+
+                    return Ok(came);
+                }
+
+                let heading = format!(
+                    "{needed_by} needs {dependency}, and {pattern} finds {} libraries:",
+                    found.len()
+                );
+
+                match choose::ask(&heading, "Which one: ", found, false, self.ui) {
+                    Some(chosen) => Ok(chosen[0].clone()),
+                    None => Err(PlanError(format!(
+                        "{needed_by} needs {dependency}, and {pattern} finds {}: {}. Give the one this project takes on \
+                         the same line too.",
+                        found.len(),
+                        found.join(", ")
+                    ))),
+                }
+            }
+        }
     }
 
     /// What the libraries of a check need, worked out as an install of them would, fetching what it would fetch and writing
@@ -1194,7 +1648,7 @@ impl<'a> Session<'a> {
         order: &mut Vec<Step>,
     ) -> Result<(), PlanError> {
         let name = sources[index].library().name.clone();
-        let needer_root = sources[index].library().root.clone();
+        let needer = Needer::of(sources[index].library());
         let dependencies: Vec<Dependency> = sources[index]
             .library()
             .dependencies()
@@ -1203,8 +1657,9 @@ impl<'a> Session<'a> {
             .collect();
 
         for mut dependency in dependencies {
-            // By the name it goes by here: a library from the repository it names counts, whatever it is called.
-            let wanted = name_for(&dependency, recorded, sources);
+            // By the name it goes by here: a library from the repository or the folder it names counts, whatever it is
+            // called.
+            let wanted = name_for(&dependency, &needer, recorded, sources);
 
             if wanted != dependency.name {
                 self.rename(sources, index, &mut dependency, &wanted);
@@ -1277,13 +1732,14 @@ impl<'a> Session<'a> {
             let other = match given {
                 Some(other) => other,
                 None => {
-                    let needer_repository = sources[index].library().repository.clone();
                     let mut source = self.fetch_dependency(
                         &dependency,
                         &name,
-                        &needer_root,
-                        &needer_repository,
+                        &needer,
                         have.as_ref().and(have_version.as_deref()),
+                        have.as_ref()
+                            .and_then(|entry| entry.get("origin"))
+                            .and_then(Value::as_object),
                     )?;
 
                     // Its options before what it needs, since they can bring more. --with and --without reach it as they
@@ -2139,35 +2595,271 @@ impl<'a> Session<'a> {
     }
 }
 
+/// A library that needs others, as far as finding them goes: its name, its folder, where it came from and its repository.
+pub(crate) struct Needer {
+    name: String,
+    root: PathBuf,
+    origin: Map<String, Value>,
+    repository: String,
+}
+
+impl Needer {
+    pub(crate) fn of(library: &Manifest) -> Needer {
+        Needer {
+            name: library.name.clone(),
+            root: library.root.clone(),
+            origin: library.origin.clone(),
+            repository: library.repository.clone(),
+        }
+    }
+}
+
+/// Where a library is to be had: on GitHub, as a source the client fetches, or in a folder on disk, as a forward slash
+/// path. A folder's name in either may hold * or ?.
+enum Place {
+    Github(String),
+    Disk(String),
+}
+
+/// Where a folder beside a library is, for a requirement of one, ../core: in the repository the library was fetched from,
+/// at the commit it was, or on disk beside the library's own folder. Why not, for one that climbs out of that repository.
+fn beside(
+    dependency: &Dependency,
+    root: &Path,
+    origin: &Map<String, Value>,
+) -> Result<Place, String> {
+    let text = |key: &str| origin.get(key).and_then(Value::as_str);
+
+    if text("kind") != Some("github") {
+        return Ok(Place::Disk(paths::normal(&format!(
+            "{}/{}",
+            paths::posix(root),
+            dependency.source
+        ))));
+    }
+
+    let at =
+        download::address(text("source").unwrap_or_default()).map_err(|error| error.message)?;
+    let folder = paths::normal(&match &at.folder {
+        Some(folder) => format!("{folder}/{}", dependency.source),
+        None => dependency.source.clone(),
+    });
+
+    if folder == "." || folder == ".." || folder.starts_with("../") {
+        return Err(format!(
+            "{} is outside {}/{}, the repository it was fetched from",
+            dependency.source, at.owner, at.repo
+        ));
+    }
+
+    let place = format!("{}/{}/{folder}", at.owner, at.repo);
+
+    Ok(Place::Github(
+        match text("commit").or_else(|| text("ref")) {
+            Some(pinned) => format!("{place}@{pinned}"),
+            None => place,
+        },
+    ))
+}
+
+/// A folder on disk as a key, for a requirement's to be matched with.
+fn disk_key(path: &str) -> String {
+    format!("disk:{path}")
+}
+
+/// What a requirement finds its library by among those installed and those of the run: the repository its source names,
+/// owner/name with a folder after it when it names one, or for a folder beside the library that needs it, that folder,
+/// in the repository the library came from or on disk.
+fn wanted_key(dependency: &Dependency, needer: &Needer) -> Option<String> {
+    if !dependency.is_local() {
+        return manifest::repository_key(&dependency.source);
+    }
+
+    match beside(dependency, &needer.root, &needer.origin).ok()? {
+        Place::Github(source) => manifest::repository_key(&source),
+        Place::Disk(path) => Some(disk_key(&path)),
+    }
+}
+
+/// What a library can be found by: the repository its libnima.yml names, and where it came from, owner/name with its
+/// folder, or its folder on disk.
+fn keys_of(repository: Option<&str>, origin: Option<&Map<String, Value>>) -> Vec<String> {
+    let mut keys: Vec<String> = repository
+        .and_then(manifest::repository_key)
+        .into_iter()
+        .collect();
+
+    if let Some(origin) = origin {
+        keys.extend(
+            origin
+                .get("source")
+                .and_then(Value::as_str)
+                .and_then(manifest::repository_key),
+        );
+
+        if origin.get("kind").and_then(Value::as_str) == Some("folder") {
+            keys.extend(origin.get("path").and_then(Value::as_str).map(disk_key));
+        }
+    }
+
+    keys
+}
+
+/// The library folders on disk a path with * or ? in its folders' names matches, each holding a libnima.yml, in order.
+pub(crate) fn folders_on_disk(pattern: &str) -> Vec<PathBuf> {
+    fn wild(part: &str) -> bool {
+        part.contains(['*', '?'])
+    }
+
+    let parts: Vec<&str> = pattern.split('/').collect();
+    let fixed = parts.iter().take_while(|part| !wild(part)).count();
+    let mut start = parts[..fixed].join("/");
+
+    // The top of a drive is D:/, where D: alone is the folder Windows was last in on it.
+    if start.is_empty() || start.ends_with(':') {
+        start.push('/');
+    }
+
+    let mut found = vec![PathBuf::from(start)];
+
+    for part in &parts[fixed..] {
+        let mut next = Vec::new();
+
+        for folder in &found {
+            if !wild(part) {
+                next.push(folder.join(part));
+                continue;
+            }
+
+            let Ok(entries) = std::fs::read_dir(folder) else {
+                continue;
+            };
+
+            for entry in entries.flatten() {
+                if entry.path().is_dir()
+                    && paths::name_matches(&entry.file_name().to_string_lossy(), part)
+                {
+                    next.push(entry.path());
+                }
+            }
+        }
+
+        found = next;
+    }
+
+    found.retain(|folder| manifest::manifest_path(folder).is_some());
+    found.sort();
+    found
+}
+
+/// Of the libraries a * or ? finds, folders on disk or owner/name/folder@ref on GitHub, the one a library in the project
+/// came from, by the origin its record gives: the same folder, or else the only one of the same name, as when it came
+/// from another copy of the repository, or from GitHub where these are on disk. None when none is, or several are.
+fn came_from(origin: &Map<String, Value>, found: &[String], on_disk: bool) -> Option<String> {
+    let text = |key: &str| origin.get(key).and_then(Value::as_str);
+    let same = found.iter().find(|place| match (on_disk, text("kind")) {
+        (true, Some("folder")) => text("path").is_some_and(|path| {
+            paths::same(
+                &paths::resolve(Path::new(place.as_str())),
+                &paths::resolve(Path::new(path)),
+            )
+        }),
+        (false, Some("github")) => text("source")
+            .and_then(manifest::repository_key)
+            .is_some_and(|own| manifest::repository_key(place).is_some_and(|key| key == own)),
+        _ => false,
+    });
+
+    if let Some(same) = same {
+        return Some(same.clone());
+    }
+
+    let name = origin_folder(origin)?;
+    let mut named = found.iter().filter(|place| {
+        let folder = if on_disk {
+            disk_folder_name(place)
+        } else {
+            github_folder_name(place)
+        };
+
+        folder.is_some_and(|folder| folder.eq_ignore_ascii_case(&name))
+    });
+
+    match (named.next(), named.next()) {
+        (Some(one), None) => Some(one.clone()),
+        _ => None,
+    }
+}
+
+/// The name of the folder a library in the project came from, by the origin its record gives: its folder on disk, or its
+/// folder of a repository on GitHub. None for anything else, such as a whole repository or a zip.
+fn origin_folder(origin: &Map<String, Value>) -> Option<String> {
+    let text = |key: &str| origin.get(key).and_then(Value::as_str);
+
+    match text("kind")? {
+        "folder" => disk_folder_name(text("path")?),
+        "github" => github_folder_name(text("source")?),
+        _ => None,
+    }
+}
+
+/// The name of the last folder of a path on disk.
+fn disk_folder_name(path: &str) -> Option<String> {
+    Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+}
+
+/// The name of the last folder of owner/name/folder on GitHub, with an @ref or without. None for a whole repository.
+fn github_folder_name(source: &str) -> Option<String> {
+    let folder = download::address(source).ok()?.folder?;
+
+    folder.rsplit('/').next().map(str::to_string)
+}
+
+/// A source as it is said: a commit after the @ by its first seven characters, as GitHub shows one.
+fn shown_source(source: &str) -> String {
+    match source.rsplit_once('@') {
+        Some((place, commit))
+            if commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            format!("{place}@{}", &commit[..7])
+        }
+        _ => source.to_string(),
+    }
+}
+
 /// The name a library a requirement asks for goes by here.
 ///
 /// The requirement's own when a library of that name is installed or in the run. Otherwise that of a library installed, or
 /// in the run, that comes from the repository the requirement names, whatever it is called: the repository its libnima.yml
-/// names, or the one it was fetched from. One in the run comes before one installed, as it goes in anyway. The requirement's
-/// own name when none does, which then has to be fetched.
-fn name_for(dependency: &Dependency, recorded: &Map<String, Value>, sources: &[Source]) -> String {
+/// names, or the one it was fetched from. For a requirement of a folder, owner/name/folder or ../folder beside the library
+/// that needs it, one from that folder, where a * or ? in its name stands for any part of one. One in the run comes before
+/// one installed, as it goes in anyway. The requirement's own name when none does, which then has to be fetched.
+pub(crate) fn name_for(
+    dependency: &Dependency,
+    needer: &Needer,
+    recorded: &Map<String, Value>,
+    sources: &[Source],
+) -> String {
     let named = recorded.get(&dependency.name).is_some_and(Value::is_object)
         || sources
             .iter()
             .any(|source| source.library().name == dependency.name);
 
-    let Some(wanted) = manifest::repository_key(&dependency.source).filter(|_| !named) else {
+    let Some(wanted) = wanted_key(dependency, needer).filter(|_| !named) else {
         return dependency.name.clone();
     };
 
-    let from = |repository: Option<&str>, origin: Option<&str>| {
-        [repository, origin]
-            .into_iter()
-            .flatten()
-            .filter_map(manifest::repository_key)
-            .any(|key| key == wanted)
-    };
+    let from = |keys: Vec<String>| keys.iter().any(|key| manifest::key_matches(&wanted, key));
 
+    // Not the library that needs it, which a * could find as well.
     let in_run = sources.iter().find(|source| {
-        from(
-            Some(source.library().repository.as_str()),
-            source.origin.get("source").and_then(Value::as_str),
-        )
+        source.library().name != needer.name
+            && from(keys_of(
+                Some(source.library().repository.as_str()),
+                Some(&source.library().origin),
+            ))
     });
 
     if let Some(source) = in_run {
@@ -2176,15 +2868,12 @@ fn name_for(dependency: &Dependency, recorded: &Map<String, Value>, sources: &[S
 
     recorded
         .iter()
-        .filter(|(_, entry)| entry.is_object())
+        .filter(|(name, entry)| entry.is_object() && **name != needer.name)
         .find(|(_, entry)| {
-            from(
+            from(keys_of(
                 entry.get("repository").and_then(Value::as_str),
-                entry
-                    .get("origin")
-                    .and_then(|origin| origin.get("source"))
-                    .and_then(Value::as_str),
-            )
+                entry.get("origin").and_then(Value::as_object),
+            ))
         })
         .map_or_else(|| dependency.name.clone(), |(name, _)| name.clone())
 }
@@ -2731,8 +3420,20 @@ pub fn run_with(mut client: Client, request: &Request, ui: &mut dyn Ui) -> i32 {
         return 2;
     }
 
-    let Some(platform) = choose_platform(request, &folder, &mut client, ui) else {
+    let Some((platform, libraries)) = choose_platform(request, &folder, &mut client, ui) else {
         return 2;
+    };
+
+    // A list of libraries among those named goes on as the ones picked of it, each as if it had been named.
+    let picked;
+    let request = if libraries == request.libraries {
+        request
+    } else {
+        picked = Request {
+            libraries,
+            ..request.clone()
+        };
+        &picked
     };
 
     // Which platform, and what told it, once at the top of every run on a project.
@@ -2785,6 +3486,9 @@ pub fn run_with(mut client: Client, request: &Request, ui: &mut dyn Ui) -> i32 {
         Ok(session) => session,
         Err(Stop(code)) => return code,
     };
+
+    // Before any library is read, since which variant of one goes in is settled as it is read.
+    session.variants = request.variants.clone();
 
     if !request.uninstall.is_empty() {
         return session.uninstall(&request.uninstall);

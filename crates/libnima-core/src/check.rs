@@ -15,9 +15,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::flow::{Request, Session, Source, say_requirements};
+use crate::flow::{self, Request, Session, Source, say_requirements};
 use crate::installer::Held;
-use crate::manifest::{self, MANIFEST_NAME};
+use crate::manifest::{self, LibraryList, MANIFEST_NAME};
 use crate::paths;
 use crate::platform::Platform;
 use crate::report::{self, Style, item};
@@ -109,6 +109,19 @@ pub fn lint_text(root: &Path, path: &Path, text: &str) -> Vec<Problem> {
         }];
     }
 
+    // A list of libraries names them rather than being one, and is checked against the folders beside it.
+    match manifest::library_list(data) {
+        Ok(Some(list)) => return lint_list(root, data, &list),
+        Ok(None) => {}
+        Err(error) => {
+            return vec![Problem {
+                line: error.line,
+                message: plain(&error.message),
+                warning: false,
+            }];
+        }
+    }
+
     let platforms = match manifest::platforms_of(data) {
         Ok(Some(platforms)) => platforms,
         Ok(None) => vec![],
@@ -156,6 +169,114 @@ pub fn lint_text(root: &Path, path: &Path, text: &str) -> Vec<Problem> {
     problems
 }
 
+/// What is wrong with a list of libraries, against the folders beside it in `root`. A folder it names that is not there, or
+/// holds no library, is an error, since a run would offer nothing for it; a wildcard that matches none, and a library beside
+/// it that it does not name, are warnings, as either can be meant.
+fn lint_list(root: &Path, data: &crate::yaml::Mapping, list: &LibraryList) -> Vec<Problem> {
+    let mut problems: Vec<Problem> = list
+        .warnings
+        .iter()
+        .map(|(line, message)| Problem {
+            line: Some(*line),
+            message: message.clone(),
+            warning: true,
+        })
+        .collect();
+    // The folders it names, for the libraries beside it that it leaves out.
+    let mut named: Vec<PathBuf> = Vec::new();
+
+    for entry in &list.entries {
+        let Some(folder) = entry.folder() else {
+            continue;
+        };
+        let shown = &entry.entry;
+        let mut say = |message: String, warning: bool| {
+            problems.push(Problem {
+                line: Some(entry.line),
+                message,
+                warning,
+            });
+        };
+
+        if manifest::is_pattern(folder) {
+            let found = flow::folders_on_disk(&paths::posix(&root.join(folder)));
+
+            if found.is_empty() {
+                say(
+                    format!(
+                        "libraries has {shown}, and no folder it matches holds a {MANIFEST_NAME}"
+                    ),
+                    true,
+                );
+            }
+
+            named.extend(found);
+            continue;
+        }
+
+        let path = root.join(folder);
+
+        if !path.is_dir() {
+            say(
+                format!("libraries has {shown}, and there is no folder {folder} beside this file."),
+                false,
+            );
+        } else if manifest::manifest_path(&path).is_none() {
+            say(
+                format!(
+                    "libraries has {shown}, and {folder} holds no {MANIFEST_NAME}, so it is no library."
+                ),
+                false,
+            );
+        } else if manifest::is_list_at(&path) {
+            say(
+                format!(
+                    "libraries has {shown}, and {folder} is a list itself. A list names libraries: name the ones in \
+                     it here."
+                ),
+                false,
+            );
+        }
+
+        named.push(path);
+    }
+
+    // A library beside the list that it does not name is mostly one forgotten when it was added.
+    let mut beside: Vec<PathBuf> = std::fs::read_dir(root)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir() && manifest::manifest_path(path).is_some())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    beside.sort();
+
+    for path in beside {
+        if named.iter().any(|one| paths::same(one, &path)) {
+            continue;
+        }
+
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+
+        problems.push(Problem {
+            line: data.line_of("libraries"),
+            message: format!(
+                "{name} holds a {MANIFEST_NAME} and the list does not name it: add ./{name}, or leave it out on purpose"
+            ),
+            warning: true,
+        });
+    }
+
+    problems
+}
+
 /// The line a warning about a manifest is about, when one key of it is: a kind or a category that is none of the
 /// known, a key libNIMA does not read, version: against the tag, an option with no description.
 fn warning_line(data: &crate::yaml::Mapping, warning: &str) -> Option<usize> {
@@ -175,6 +296,10 @@ fn warning_line(data: &crate::yaml::Mapping, warning: &str) -> Option<usize> {
 
     if warning.starts_with("version_header ") {
         return data.line_of("version_header");
+    }
+
+    if warning.starts_with("variants is read by ") {
+        return data.line_of("variants");
     }
 
     if let Some(key) = warning.strip_suffix(" is no key libNIMA reads, so it was left out") {

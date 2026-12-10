@@ -96,16 +96,36 @@ static VERSION_TAG: LazyLock<Regex> =
 static OPTION_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9_-]*$").expect("a valid pattern"));
 
-/// A library another one needs: name, or owner/name, then @tag, @branch or @commit,
-/// then >= the oldest version.
+/// A library another one needs: name, owner/name, or a folder of a repository, owner/name/folder, then @tag, @branch or
+/// @commit, then >= the oldest version. Or a folder beside the library that needs it, ./folder or ../folder, which takes
+/// no ref. The name of a folder can hold * and ?, so that any of several libraries will do: ../core-*.
 static DEPENDENCY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)(?:@([A-Za-z0-9_.][A-Za-z0-9_./-]*))?\s*(?:>=\s*(\S+))?$")
-        .expect("a valid pattern")
+    Regex::new(
+        r"^(\.\.?(?:/[A-Za-z0-9_.*?-]+)+|[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.*?-]+)*)?)(?:@([A-Za-z0-9_.][A-Za-z0-9_./-]*))?\s*(?:>=\s*(\S+))?$",
+    )
+    .expect("a valid pattern")
 });
 
 const DEPENDENCY_HELP: &str = "Write a library as its name, like \"osal\", with an owner for anyone else's, \
-     like \"someone/lib\", then @ and a tag, branch or commit if one is wanted, like \"someone/lib@v1.2.0\", \
-     and the oldest version that will do, like \"osal >= 1.1.0\".";
+     like \"someone/lib\", and its folder after that for one in a folder of the repository, like \"someone/repo/lib\", \
+     then @ and a tag, branch or commit if one is wanted, like \"someone/lib@v1.2.0\", \
+     and the oldest version that will do, like \"osal >= 1.1.0\". A folder beside this library is \"../lib\", \
+     and * in a folder's name takes any of several, like \"../core-*\".";
+
+/// The first libNIMA that reads a requirement of a folder: owner/name/folder, or ../folder beside the library.
+pub const FOLDERS_SINCE: &str = "1.6.0";
+
+/// The first libNIMA that reads variants. An older one leaves the key out, and installs the library with no variant's parts.
+pub const VARIANTS_SINCE: &str = "1.6.0";
+
+/// What only the top of a libnima.yml gives, and no variant: what the library is, the same whichever variant goes in.
+pub const TOP_ONLY: [&str; 5] = [
+    "name",
+    "version",
+    "version_header",
+    "repository",
+    "variants",
+];
 
 /// A manifest is missing, unreadable, or does not describe a usable library.
 #[derive(Debug, Clone, PartialEq)]
@@ -602,6 +622,60 @@ impl Dependency {
 
         let found = found.expect("checked above");
         let source = found[1].to_string();
+        let local = is_local(&source);
+        let refused = |why: &str| {
+            Err(ManifestError::at(
+                line,
+                format!("requires.libraries has \"{spoken}\": {why}"),
+            ))
+        };
+
+        if !local
+            && source
+                .split('/')
+                .skip(2)
+                .any(|part| part == "." || part == "..")
+        {
+            return refused(
+                "a folder of a repository is a path from the repository's top, with no . or .. in it. A folder \
+                 beside this library is ../folder.",
+            );
+        }
+
+        if local && found.get(2).is_some() {
+            return refused(
+                "a folder beside this library comes from where this library comes from, at the same commit, so it \
+                 takes no @ and no ref.",
+            );
+        }
+
+        let folder = if local {
+            paths::normal(&source)
+        } else {
+            source.clone()
+        };
+        let leaf = paths::leaf(&folder).to_string();
+
+        if leaf == "." || leaf == ".." {
+            return refused(
+                "it ends in no folder's name. Name the folder the library is in, like ../core.",
+            );
+        }
+
+        if name.is_none() && leaf.contains(['*', '?']) {
+            return refused(
+                "a * or ? in the last folder's name leaves the library's name unknown. Write it as a mapping, source: \
+                 with name:, the name the library goes by.",
+            );
+        }
+
+        if manifest.is_some() && (local || source.contains(['*', '?'])) {
+            return refused(
+                "manifest: is for a repository with no libnima.yml, and a folder beside this library, or one a \
+                 wildcard finds, has one of its own.",
+            );
+        }
+
         let minimum_text = found
             .get(3)
             .map(|text| text.as_str().to_string())
@@ -632,7 +706,7 @@ impl Dependency {
         };
 
         Ok(Dependency {
-            name: name.unwrap_or_else(|| paths::leaf(&source).to_string()),
+            name: name.unwrap_or(leaf),
             reference: found.get(2).map(|text| text.as_str().to_string()),
             source,
             minimum_text,
@@ -647,6 +721,21 @@ impl Dependency {
             Some(reference) => format!("{}@{reference}", self.source),
             None => self.source.clone(),
         }
+    }
+
+    /// A folder beside the library that needs it, ./name or ../name, rather than a repository on GitHub.
+    pub fn is_local(&self) -> bool {
+        is_local(&self.source)
+    }
+
+    /// Whether a * or ? in a folder's name lets any of several libraries meet it.
+    pub fn is_pattern(&self) -> bool {
+        self.source.contains(['*', '?'])
+    }
+
+    /// Whether it names a folder: one of a repository, owner/name/folder, or one beside the library that needs it.
+    pub fn names_folder(&self) -> bool {
+        self.is_local() || self.source.split('/').count() > 2
     }
 
     /// Whether a library at this version will do. Any version will, with no minimum.
@@ -673,17 +762,37 @@ impl fmt::Display for Dependency {
 }
 
 /// owner/name of a repository, in lower case, however it is written: owner/name with an @ref or not, or a GitHub URL with
-/// or without www. and .git. None for a bare name, which names no owner, and for anything else.
+/// or without www. and .git. A library in a folder of a repository is owner/name/folder. None for a bare name, which names
+/// no owner, for a folder beside a library, which names no repository, and for anything else.
 pub fn repository_key(text: &str) -> Option<String> {
     let text = text.trim();
 
-    if !text.contains('/') {
+    if !text.contains('/') || is_local(text) {
         return None;
     }
 
-    let (owner, repo, _) = crate::download::split_ref(text).ok()?;
+    let found = crate::download::address(text).ok()?;
 
-    Some(format!("{}/{}", owner.to_lowercase(), repo.to_lowercase()))
+    Some(found.place().to_lowercase())
+}
+
+/// A requirement's source that names a folder beside the library needing it, ./name or ../name.
+pub fn is_local(source: &str) -> bool {
+    source.starts_with("./") || source.starts_with("../")
+}
+
+/// Whether the library a key is for is one a requirement names by `wanted`: two keys as repository_key() gives them, or
+/// two folders' paths. Part by part and without case, where a * or ? in a part of `wanted` stands for any part of a
+/// folder's name.
+pub fn key_matches(wanted: &str, key: &str) -> bool {
+    let wanted: Vec<&str> = wanted.split('/').collect();
+    let key: Vec<&str> = key.split('/').collect();
+
+    wanted.len() == key.len()
+        && wanted
+            .iter()
+            .zip(&key)
+            .all(|(wanted, key)| paths::name_matches(key, wanted))
 }
 
 /// A part of a library the user chooses at install, as littlefs is for spif.
@@ -1117,6 +1226,468 @@ pub fn check_version(data: &Mapping) -> Result<(), ManifestError> {
     Ok(())
 }
 
+/// The variants a parsed manifest offers, in its order, none when it gives none. Each is a name, typed after --variant, and a
+/// mapping of what it adds to the top of the file, which never gives what only the top does.
+pub fn variants_of(data: &Mapping) -> Result<Vec<Variant>, ManifestError> {
+    let Some(given) = data.given("variants") else {
+        return Ok(Vec::new());
+    };
+
+    let Some(map) = given.as_map() else {
+        return Err(ManifestError::at(
+            given.line,
+            "variants should name each variant, with what it adds to the top of the file under it.",
+        ));
+    };
+
+    let mut found = Vec::new();
+
+    for entry in &map.entries {
+        if !OPTION_NAME.is_match(&entry.key) {
+            return Err(ManifestError::at(
+                entry.line,
+                format!(
+                    "variants has {}. Name a variant in lower case letters, digits, _ and -, starting with a letter, \
+                     since it is typed after --variant.",
+                    quoted(&entry.key)
+                ),
+            ));
+        }
+
+        let body = match &entry.value.value {
+            Value::Null => None,
+            Value::Map(body) => Some(body),
+            _ => {
+                return Err(ManifestError::at(
+                    entry.line,
+                    format!(
+                        "variants.{} should hold a description, and what it adds to the top of the file.",
+                        entry.key
+                    ),
+                ));
+            }
+        };
+        let mut description = String::new();
+
+        if let Some(body) = body {
+            for key in TOP_ONLY {
+                if let Some(line) = body.line_of(key) {
+                    return Err(ManifestError::at(
+                        line,
+                        format!(
+                            "variants.{} gives {key}, which only the top of the file gives: it is the same whichever \
+                             variant goes in.",
+                            entry.key
+                        ),
+                    ));
+                }
+            }
+
+            if let Some(line) = body
+                .given("requires")
+                .and_then(Node::as_map)
+                .and_then(|requires| requires.line_of("libnima"))
+            {
+                return Err(ManifestError::at(
+                    line,
+                    format!(
+                        "variants.{} gives requires.libnima, which only the top of the file gives: it is the same \
+                         whichever variant goes in.",
+                        entry.key
+                    ),
+                ));
+            }
+
+            if let Some(text) = body.given("description") {
+                if text.as_map().is_some() || text.as_list().is_some() {
+                    return Err(ManifestError::at(
+                        text.line,
+                        format!(
+                            "variants.{}.description is one line, the one the question about it shows.",
+                            entry.key
+                        ),
+                    ));
+                }
+
+                description = text.text().trim().to_string();
+            }
+        }
+
+        found.push(Variant {
+            name: entry.key.clone(),
+            description,
+        });
+    }
+
+    Ok(found)
+}
+
+/// A parsed manifest with one of its variants put in, so the rest of the reader reads it as one file: what the variant gives
+/// is added to the top's, a list to its list and a mapping key by key. Anything else both give is refused, since which of the
+/// two is meant cannot be told. Each line stays where it is in the file, so what is said about one points at it.
+pub fn with_variant(data: &Mapping, name: &str) -> Result<Mapping, ManifestError> {
+    let mut merged = Mapping {
+        entries: data
+            .entries
+            .iter()
+            .filter(|entry| entry.key != "variants")
+            .cloned()
+            .collect(),
+    };
+    let body = data
+        .given("variants")
+        .and_then(Node::as_map)
+        .and_then(|variants| variants.given(name))
+        .and_then(Node::as_map);
+
+    if let Some(body) = body {
+        // Its description is the line of the question about it, and not the library's.
+        let adds = Mapping {
+            entries: body
+                .entries
+                .iter()
+                .filter(|entry| entry.key != "description")
+                .cloned()
+                .collect(),
+        };
+
+        add_variant(&mut merged, &adds, name, "")?;
+    }
+
+    Ok(merged)
+}
+
+/// Put what a variant gives at `path` into the mapping the top of the file has there.
+fn add_variant(
+    into: &mut Mapping,
+    adds: &Mapping,
+    variant: &str,
+    path: &str,
+) -> Result<(), ManifestError> {
+    for entry in &adds.entries {
+        let here = if path.is_empty() {
+            entry.key.clone()
+        } else {
+            format!("{path}.{}", entry.key)
+        };
+        let Some(found) = into.entries.iter_mut().find(|have| have.key == entry.key) else {
+            into.entries.push(entry.clone());
+            continue;
+        };
+
+        if entry.value.is_null() {
+            continue;
+        }
+
+        if found.value.is_null() {
+            found.value = entry.value.clone();
+            continue;
+        }
+
+        let shape = |value: &Value| match value {
+            Value::List(_) => Some("list"),
+            Value::Map(_) => Some("mapping"),
+            _ => None,
+        };
+        let (top, own) = (shape(&found.value.value), shape(&entry.value.value));
+        let top_line = found.line;
+
+        match (&mut found.value.value, &entry.value.value) {
+            (Value::List(list), Value::List(more)) => list.extend(more.iter().cloned()),
+            (Value::Map(map), Value::Map(more)) => add_variant(map, more, variant, &here)?,
+            _ => {
+                let why = match (top, own) {
+                    (Some(top), Some(own)) => format!(
+                        "The top gives a {top} and the variant a {own}: write both the same way, a list, or titles \
+                         with a list under each."
+                    ),
+                    _ => "A list is added to, and a mapping key by key: anything else goes in one place, at the top \
+                          for every variant, or in each variant."
+                        .to_string(),
+                };
+
+                return Err(ManifestError::at(
+                    entry.line,
+                    format!(
+                        "variants.{variant} gives {here}, and the top of the file gives it too, on line {top_line}. {why}"
+                    ),
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// A file with variants that does not ask for the libNIMA that reads them. An older libNIMA leaves the key out and installs
+/// the library with none of a variant's parts, where with requires.libnima it says to update.
+fn variants_warning(data: &Mapping) -> Option<String> {
+    let asked = data
+        .given("requires")
+        .and_then(Node::as_map)
+        .and_then(|requires| requires.given("libnima"))
+        .and_then(|asked| version_tuple(&asked.text()));
+
+    if asked >= version_tuple(VARIANTS_SINCE) {
+        return None;
+    }
+
+    Some(format!(
+        "variants is read by libNIMA {VARIANTS_SINCE} and newer, and an older one leaves it out and installs the library \
+         with no variant's parts: give requires.libnima: {VARIANTS_SINCE}, so that one says to update instead"
+    ))
+}
+
+/// The first libNIMA that reads a list of libraries: a libnima.yml that gives libraries at its top, and no library.
+pub const LISTS_SINCE: &str = "1.6.0";
+
+/// What a list of libraries gives: the libraries, a line about them, and the libNIMA that reads it.
+const LIST_KEYS: [&str; 3] = ["libraries", "description", "requires"];
+
+/// The ways a list names a library, for the message about one it cannot read.
+const LIST_HELP: &str = "Each line is ./ and a folder below this file's, such as ./core, * and ? in a folder's name taking \
+                         every folder they match, such as ./core-*, or another repository on GitHub, such as owner/repo or \
+                         owner/repo/folder.";
+
+/// The name of a folder a list names: letters, digits, _, . and -, and * and ? to match several.
+static LIST_PART: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.*?-]+$").expect("a valid pattern"));
+
+/// A word that could be a folder or a repository's name, and says neither.
+static LIST_BARE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.-]+$").expect("a valid pattern"));
+
+/// Another repository, by its owner: owner/name, a folder of it after that, and a ref after an @.
+static LIST_REPOSITORY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.*?-]+)*/?(?:@\S+)?$")
+        .expect("a valid pattern")
+});
+
+/// One library a list names, as the list writes it, and its line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListEntry {
+    /// ./ and a folder below the list's, * and ? in it taking every folder they match, or another repository on GitHub.
+    pub entry: String,
+    pub line: usize,
+}
+
+impl ListEntry {
+    /// The folder of the list's own it names, from the list's: core for ./core. None for another repository.
+    pub fn folder(&self) -> Option<&str> {
+        self.entry
+            .strip_prefix("./")
+            .map(|folder| folder.trim_end_matches('/'))
+    }
+}
+
+/// A libnima.yml that names libraries rather than being one, as the top of a repository of several has. Given to a run, by
+/// its folder or its repository, it asks which of them to install.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LibraryList {
+    pub description: String,
+    pub entries: Vec<ListEntry>,
+    /// What is worth saying about it and refuses nothing, each with its line.
+    pub warnings: Vec<(usize, String)>,
+}
+
+/// Whether a parsed libnima.yml is a list of libraries: it gives libraries at its top, which a library never does.
+pub fn is_list(data: &Mapping) -> bool {
+    data.has("libraries")
+}
+
+/// The list a parsed libnima.yml is, None when it is a library's. Read after check_version(), as a library is.
+pub fn library_list(data: &Mapping) -> Result<Option<LibraryList>, ManifestError> {
+    let Some(line) = data.line_of("libraries") else {
+        return Ok(None);
+    };
+
+    for entry in &data.entries {
+        if !LIST_KEYS.contains(&entry.key.as_str()) {
+            return Err(ManifestError::at(
+                entry.line,
+                format!(
+                    "{} is a key of a library's, and this file is a list of libraries, as libraries: at its top says. \
+                     Give each library a libnima.yml of its own, in its folder, and name the folder here.",
+                    entry.key
+                ),
+            ));
+        }
+    }
+
+    if let Some(requires) = data.given("requires") {
+        let other = match requires.as_map() {
+            Some(map) => map
+                .entries
+                .iter()
+                .find(|entry| entry.key != "libnima")
+                .map(|entry| entry.line),
+            None => Some(requires.line),
+        };
+
+        if let Some(at) = other {
+            return Err(ManifestError::at(
+                at,
+                "requires of a list gives libnima alone: what each library needs is in its own libnima.yml.",
+            ));
+        }
+    }
+
+    let description = match data.given("description") {
+        Some(text) if text.as_map().is_some() || text.as_list().is_some() => {
+            return Err(ManifestError::at(
+                text.line,
+                "description is one line, about the libraries the list names.",
+            ));
+        }
+        Some(text) => text.text().trim().to_string(),
+        None => String::new(),
+    };
+
+    let items = match data.get("libraries").map(|node| &node.value) {
+        Some(Value::List(items)) if !items.is_empty() => items,
+        Some(Value::Null | Value::List(_)) | None => {
+            return Err(ManifestError::at(
+                line,
+                format!("libraries names no library. {LIST_HELP}"),
+            ));
+        }
+        Some(_) => {
+            return Err(ManifestError::at(
+                line,
+                format!("libraries is a list, a line for each library. {LIST_HELP}"),
+            ));
+        }
+    };
+
+    let mut list = LibraryList {
+        description,
+        ..LibraryList::default()
+    };
+
+    if let Some(warning) = list_warning(data) {
+        let at = data
+            .get("requires")
+            .and_then(Node::as_map)
+            .and_then(|requires| requires.line_of("libnima"))
+            .unwrap_or(line);
+
+        list.warnings.push((at, warning));
+    }
+
+    for item in items {
+        if item.as_map().is_some() || item.as_list().is_some() {
+            return Err(ManifestError::at(
+                item.line,
+                format!(
+                    "libraries has a {} on this line, where each is one line of text. {LIST_HELP}",
+                    if item.as_map().is_some() {
+                        "mapping"
+                    } else {
+                        "list"
+                    }
+                ),
+            ));
+        }
+
+        let text = item.text().trim().to_string();
+
+        list_entry(&text, item.line)?;
+
+        let same =
+            |entry: &ListEntry| entry.entry.trim_end_matches('/') == text.trim_end_matches('/');
+
+        if list.entries.iter().any(same) {
+            list.warnings
+                .push((item.line, format!("libraries names {text} twice")));
+            continue;
+        }
+
+        list.entries.push(ListEntry {
+            entry: text,
+            line: item.line,
+        });
+    }
+
+    Ok(Some(list))
+}
+
+/// Whether a line of a list names a library a way it can: ./ and a folder below the list's, or another repository on
+/// GitHub, with no wildcard, since only the list's own folders can be looked through for them.
+fn list_entry(text: &str, line: usize) -> Result<(), ManifestError> {
+    let refuse = |why: String| Err(ManifestError::at(line, why));
+    let shown = quoted(text);
+    let not_one = || {
+        refuse(format!(
+            "libraries has {shown}, which is not one of the ways to name a library here. {LIST_HELP}"
+        ))
+    };
+
+    if text == "." || text == "./" {
+        return refuse(format!(
+            "libraries has {shown}, the folder this file is in, which holds the list and no library. Name the folders \
+             below it, such as ./core."
+        ));
+    }
+
+    if let Some(own) = text.strip_prefix("./") {
+        let fits = own
+            .trim_end_matches('/')
+            .split('/')
+            .all(|part| LIST_PART.is_match(part) && part != "." && part != "..");
+
+        return if fits { Ok(()) } else { not_one() };
+    }
+
+    if LIST_BARE.is_match(text) && text != "." && text != ".." {
+        return refuse(format!(
+            "libraries has {shown}. Write ./{text} for the folder {text} beside this file, or owner/{text} for a \
+             repository on GitHub."
+        ));
+    }
+
+    let named = text.split('@').next().unwrap_or(text);
+    let climbs = named.split('/').any(|part| part == "." || part == "..");
+
+    if climbs || !(crate::download::is_address(text) || LIST_REPOSITORY.is_match(text)) {
+        return not_one();
+    }
+
+    match crate::download::address(text) {
+        Ok(found)
+            if found
+                .folder
+                .as_deref()
+                .is_some_and(|folder| folder.contains(['*', '?'])) =>
+        {
+            refuse(format!(
+                "libraries has {shown}. A wildcard picks folders of this list's own, such as ./core-*: name another \
+                 repository's libraries one by one."
+            ))
+        }
+        Ok(_) => Ok(()),
+        Err(error) => refuse(format!("libraries has {shown}: {}", error.message)),
+    }
+}
+
+/// A list that does not ask for the libNIMA that reads it. An older libNIMA takes it for a library's file, and refuses it
+/// for what a library lacks, where with requires.libnima it says to update.
+fn list_warning(data: &Mapping) -> Option<String> {
+    let asked = data
+        .given("requires")
+        .and_then(Node::as_map)
+        .and_then(|requires| requires.given("libnima"))
+        .and_then(|asked| version_tuple(&asked.text()));
+
+    if asked >= version_tuple(LISTS_SINCE) {
+        return None;
+    }
+
+    Some(format!(
+        "libraries is read by libNIMA {LISTS_SINCE} and newer, and an older one reads this file as a broken library: give \
+         requires.libnima: {LISTS_SINCE}, so that one says to update instead"
+    ))
+}
+
 /// What a libnima.yml says about one library.
 #[derive(Debug, Clone)]
 pub struct Manifest {
@@ -1166,6 +1737,19 @@ pub struct Manifest {
     /// The section of the platform this was read for.
     pub part: Part,
     pub warnings: Vec<String>,
+    /// The variants it comes in, one for each chip or board, in the file's order. None for a library that has none.
+    pub variants: Vec<Variant>,
+    /// The variant it was read with, whose parts are in the rest of it. None for a library that has none, and for one read
+    /// with none taken, only to be checked.
+    pub variant: Option<String>,
+}
+
+/// One of the variants a library comes in, of which one goes in: its name, typed after --variant, and the line the question
+/// about it shows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Variant {
+    pub name: String,
+    pub description: String,
 }
 
 impl Manifest {
@@ -2206,6 +2790,8 @@ fn read_library(
         origin: Map::new(),
         part: Part::None,
         warnings: Vec::new(),
+        variants: Vec::new(),
+        variant: None,
     };
 
     // Last, so the platform sees the library as read: a section of its own comes from here.
@@ -2249,6 +2835,7 @@ fn warnings_of(manifest: &Manifest, data: &Mapping, running: Option<Platform>) -
     }
 
     found.extend(version_file_warnings(manifest, data));
+    found.extend(folder_warnings(manifest, data));
 
     if !KINDS.contains(&manifest.kind.as_str()) {
         found.push(format!(
@@ -2290,6 +2877,41 @@ fn warnings_of(manifest: &Manifest, data: &Mapping, running: Option<Platform>) -
     }
 
     found
+}
+
+/// A requirement of a folder in a file that does not ask for the libNIMA that reads one. An older libNIMA stops at the
+/// line and says it is written wrong, where with requires.libnima it says to update.
+fn folder_warnings(manifest: &Manifest, data: &Mapping) -> Vec<String> {
+    let since = version_tuple(FOLDERS_SINCE);
+    let asked = data
+        .given("requires")
+        .and_then(Node::as_map)
+        .and_then(|requires| requires.given("libnima"))
+        .and_then(|asked| version_tuple(&asked.text()));
+
+    if asked >= since {
+        return Vec::new();
+    }
+
+    let mut folders: Vec<&str> = manifest
+        .requires
+        .libraries
+        .iter()
+        .chain(manifest.options.iter().flat_map(|option| &option.libraries))
+        .filter(|dependency| dependency.names_folder())
+        .map(|dependency| dependency.source.as_str())
+        .collect();
+    folders.dedup();
+
+    if folders.is_empty() {
+        return Vec::new();
+    }
+
+    vec![format!(
+        "requires.libraries names a folder, {}, which libNIMA {FOLDERS_SINCE} and newer reads, and an older one refuses \
+         as written wrong: give requires.libnima: {FOLDERS_SINCE}, so that one says to update instead",
+        folders.join(", ")
+    )]
 }
 
 /// What a build of the library's repository without libNIMA, or an older libNIMA, would get wrong about the version file:
@@ -2423,19 +3045,27 @@ pub fn in_file_at(path: &Path, line: Option<usize>) -> String {
 }
 
 /// What a library's file says, checked against the library's own files, for the platform
-/// of the run.
+/// of the run. `variant` is the one put in, which what is said names.
 fn checked(
     root: &Path,
     path: &Path,
     data: &Mapping,
     running: Option<Platform>,
+    variant: Option<&str>,
 ) -> Result<Manifest, ManifestError> {
     // Before anything else is read, since a manifest for a newer libNIMA may not even
     // have the fields this one expects.
     check_version(data)?;
 
+    let in_variant = variant
+        .map(|name| format!("variant {name}: "))
+        .unwrap_or_default();
     let in_file = |error: ManifestError| ManifestError {
-        message: format!("{}: {}", in_file_at(path, error.line), error.message),
+        message: format!(
+            "{}: {in_variant}{}",
+            in_file_at(path, error.line),
+            error.message
+        ),
         line: error.line,
     };
 
@@ -2686,10 +3316,61 @@ fn checked(
 /// with only an installer.yml is read through the converter, and is told about it.
 ///
 /// None for the platform reads what every platform shares and no platform's own section.
+/// A library that comes in variants is checked with each, see load_text_variant().
 pub fn load(library_root: &Path, running: Option<Platform>) -> Result<Manifest, ManifestError> {
-    let root = paths::resolve(library_root);
+    load_variant(library_root, running, None)
+}
 
-    let Some(path) = manifest_path(&root) else {
+/// As load(), with the variant of the library this install takes, None for a library that comes in none.
+pub fn load_variant(
+    library_root: &Path,
+    running: Option<Platform>,
+    variant: Option<&str>,
+) -> Result<Manifest, ManifestError> {
+    let root = paths::resolve(library_root);
+    let (path, text, converted) = manifest_text(&root)?;
+
+    load_text_variant(&root, &path, &text, running, variant).map(|mut manifest| {
+        if converted {
+            manifest.warnings.push(format!(
+                "it has an {INSTALLER_NAME} from lib-installer, read through the converter. libnima --convert writes \
+                 it out as {MANIFEST_NAME}"
+            ));
+        }
+
+        manifest
+    })
+}
+
+/// Whether the libnima.yml in a folder is a list of libraries: false for a library's, and for one that cannot be read.
+pub fn is_list_at(root: &Path) -> bool {
+    manifest_text(&paths::resolve(root))
+        .ok()
+        .and_then(|(_, text, _)| parse(&text).ok())
+        .is_some_and(|node| node.as_map().is_some_and(is_list))
+}
+
+/// The library's name and the variants its libnima.yml offers, read before the rest of it, to settle which one goes in.
+pub fn variants_at(library_root: &Path) -> Result<(String, Vec<Variant>), ManifestError> {
+    let (path, text, _) = manifest_text(&paths::resolve(library_root))?;
+    let in_file = |error: ManifestError| ManifestError {
+        message: format!("{}: {}", in_file_at(&path, error.line), error.message),
+        line: error.line,
+    };
+    let node = parse(&text).map_err(in_file)?;
+    let data = node.as_map().expect("parse() gives a mapping");
+
+    check_version(data).map_err(in_file)?;
+
+    let name = data.given("name").map(Node::text).unwrap_or_default();
+
+    Ok((name, variants_of(data).map_err(in_file)?))
+}
+
+/// The libnima.yml at the root of a library, as text of the form this libNIMA reads: where it is, and whether it is an
+/// installer.yml read through the converter.
+fn manifest_text(root: &Path) -> Result<(PathBuf, String, bool), ManifestError> {
+    let Some(path) = manifest_path(root) else {
         return Err(ManifestError::new(format!(
             "No {MANIFEST_NAME} in {}, so there is nothing that says how to install it.",
             root.display()
@@ -2710,16 +3391,7 @@ pub fn load(library_root: &Path, running: Option<Platform>) -> Result<Manifest, 
         .unwrap_or_default();
     let (text, converted) = new_form(&name, &text).map_err(in_file)?;
 
-    load_text(&root, &path, &text, running).map(|mut manifest| {
-        if converted {
-            manifest.warnings.push(format!(
-                "it has an {INSTALLER_NAME} from lib-installer, read through the converter. libnima --convert writes \
-                 it out as {MANIFEST_NAME}"
-            ));
-        }
-
-        manifest
-    })
+    Ok((path, text, converted))
 }
 
 /// Read a libnima.yml's text against the library's own folder.
@@ -2729,22 +3401,99 @@ pub fn load_text(
     text: &str,
     running: Option<Platform>,
 ) -> Result<Manifest, ManifestError> {
+    load_text_variant(root, path, text, running, None)
+}
+
+/// Read a libnima.yml's text with the variant this install takes, its parts put in.
+///
+/// A library that comes in variants read with none taken is checked with each of them, as --lint and the window check it,
+/// and what comes back is the first's, with no variant taken and the warnings of all.
+pub fn load_text_variant(
+    root: &Path,
+    path: &Path,
+    text: &str,
+    running: Option<Platform>,
+    variant: Option<&str>,
+) -> Result<Manifest, ManifestError> {
     let in_file = |error: ManifestError| ManifestError {
         message: format!("{}: {}", in_file_at(path, error.line), error.message),
         line: error.line,
     };
-
-    let node = parse(text).map_err(in_file)?;
-    let data = node.as_map().expect("parse() gives a mapping");
-
-    checked(root, path, data, running).map_err(|error| {
-        // An error from checked() names the file already.
+    // An error from checked() names the file already.
+    let named = |error: ManifestError| {
         if error.message.starts_with(&paths::posix(path)) {
             error
         } else {
             in_file(error)
         }
-    })
+    };
+
+    let node = parse(text).map_err(in_file)?;
+    let data = node.as_map().expect("parse() gives a mapping");
+
+    // Before the variants, as before anything else: a file for a newer libNIMA may write them another way.
+    check_version(data).map_err(in_file)?;
+
+    // A list names libraries, as the top of a repository of several does. A run given it asks which of them to install,
+    // so only what reads a library's file, such as a requirement that names the repository, comes here.
+    if let Some(line) = data.line_of("libraries") {
+        return Err(in_file(ManifestError::at(
+            line,
+            "It is a list of libraries, and no library itself. Given to libnima, by its folder or its repository, it asks \
+             which of them to install. Where one library needs another, name that one's own folder.",
+        )));
+    }
+
+    let offered = variants_of(data).map_err(in_file)?;
+
+    if offered.is_empty() {
+        if let Some(variant) = variant {
+            return Err(in_file(ManifestError::new(format!(
+                "It has no variants, so there is no variant {variant} to take."
+            ))));
+        }
+
+        return checked(root, path, data, running, None).map_err(named);
+    }
+
+    let taking: Vec<&Variant> = match variant {
+        Some(wanted) => match offered.iter().find(|found| found.name == wanted) {
+            Some(found) => vec![found],
+            None => {
+                let names: Vec<&str> = offered.iter().map(|found| found.name.as_str()).collect();
+
+                return Err(in_file(ManifestError::new(format!(
+                    "It has no variant called {wanted}. It has {}.",
+                    names.join(", ")
+                ))));
+            }
+        },
+        None => offered.iter().collect(),
+    };
+
+    let mut first: Option<Manifest> = None;
+    let mut warnings: Vec<String> = variants_warning(data).into_iter().collect();
+
+    for each in taking {
+        let merged = with_variant(data, &each.name).map_err(in_file)?;
+        let manifest = checked(root, path, &merged, running, Some(&each.name)).map_err(named)?;
+
+        for warning in &manifest.warnings {
+            if !warnings.contains(warning) {
+                warnings.push(warning.clone());
+            }
+        }
+
+        first.get_or_insert(manifest);
+    }
+
+    let mut manifest = first.expect("a library with variants has one at least");
+
+    manifest.warnings = warnings;
+    manifest.variants = offered;
+    manifest.variant = variant.map(str::to_string);
+
+    Ok(manifest)
 }
 
 #[cfg(test)]
@@ -3454,6 +4203,91 @@ mod tests {
         );
         assert_eq!(key("osal"), None);
         assert_eq!(key(""), None);
+        // A library in a folder of a repository is that folder, not the whole repository.
+        assert_eq!(
+            key("Tester/Mono/Core@v1").as_deref(),
+            Some("tester/mono/core")
+        );
+        assert_eq!(key("../core"), None);
+    }
+
+    #[test]
+    fn a_requirement_can_be_a_folder_of_a_repository_or_one_beside() {
+        let read = |text: &str| Dependency::read(&Node::string(text, 1));
+        let mapping = |text: &str| Dependency::read(&yaml::loads(text).unwrap().unwrap());
+
+        let folder = read("someone/mono/libs/core@v1.0.0 >= 1.0.0").unwrap();
+        assert_eq!(folder.source, "someone/mono/libs/core");
+        assert_eq!(folder.name, "core");
+        assert_eq!(folder.fetch(), "someone/mono/libs/core@v1.0.0");
+        assert!(folder.names_folder() && !folder.is_local() && !folder.is_pattern());
+
+        let beside = read("../core >= 1.0.0").unwrap();
+        assert_eq!(beside.name, "core");
+        assert!(beside.is_local() && beside.names_folder());
+        assert_eq!(read("./libs/./core").unwrap().name, "core");
+        assert_eq!(read("../x/../core").unwrap().name, "core");
+        assert!(!read("someone/lib").unwrap().names_folder());
+
+        let any = mapping("source: ../core-*\nname: core\nminimum: 0.9.0\n").unwrap();
+        assert_eq!(any.name, "core");
+        assert!(any.is_pattern());
+        assert!(mapping("source: someone/mono/core-?\nname: core\n").is_ok());
+
+        for (text, why) in [
+            ("../core-*", "name:"),
+            ("someone/mono/*", "name:"),
+            ("../core@v1", "no ref"),
+            ("someone/mono/../x", "no . or .."),
+            ("./.", "no folder's name"),
+            ("../..", "no folder's name"),
+            ("some*/mono/core", "Write a library as"),
+        ] {
+            let error = read(text).unwrap_err().message;
+            assert!(error.contains(why), "{text}: {error}");
+        }
+
+        let error = mapping("source: ../core\nmanifest: core.yml\n")
+            .unwrap_err()
+            .message;
+        assert!(error.contains("has one of its own"), "{error}");
+    }
+
+    #[test]
+    fn a_key_matches_part_by_part_with_wildcards() {
+        assert!(key_matches(
+            "someone/mono/core-*",
+            "someone/mono/core-nrf54l15"
+        ));
+        assert!(key_matches("someone/mono/core", "Someone/Mono/Core"));
+        assert!(!key_matches("someone/mono/core-*", "someone/mono/addon"));
+        assert!(!key_matches("someone/mono/*", "someone/mono/libs/core"));
+        assert!(!key_matches("someone/mono", "someone/mono/core"));
+        assert!(key_matches("disk:D:/w/core-?", "disk:d:/w/core-a"));
+    }
+
+    #[test]
+    fn a_folder_required_without_the_libnima_that_reads_it_is_said() {
+        let body = format!(
+            "version: 1.0.0\nrequires:\n  libraries:\n    - source: ../core-*\n      name: core\n{ONE}"
+        );
+        let manifest = load_body(&body, &["src/demo.h", "src/demo.c"]).unwrap();
+
+        assert!(
+            manifest
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("give requires.libnima: 1.6.0")),
+            "{:?}",
+            manifest.warnings
+        );
+
+        let body = format!(
+            "version: 1.0.0\nrequires:\n  libnima: 1.6.0\n  libraries:\n    - someone/mono/core\n{ONE}"
+        );
+        let manifest = load_body(&body, &["src/demo.h", "src/demo.c"]).unwrap();
+
+        assert!(manifest.warnings.is_empty(), "{:?}", manifest.warnings);
     }
 
     #[test]

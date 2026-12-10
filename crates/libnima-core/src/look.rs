@@ -15,7 +15,8 @@ use sha2::{Digest, Sha256};
 use crate::check::{Mark, mark_of};
 use crate::detect::{self, Candidate};
 use crate::download::{self, Client};
-use crate::flow::{self, Request, Session, choose_platform};
+use crate::flow::{self, Needer, Request, Session, choose_platform, name_for};
+use crate::list::{self, List, Listed};
 use crate::manifest::{self, Manifest};
 use crate::paths;
 use crate::platform::arduino::sketchbook;
@@ -314,6 +315,8 @@ pub struct Looked {
     pub manifest: Option<ManifestText>,
     /// Whether what stopped it may be put right with a token.
     pub needs_token: bool,
+    /// What a list of libraries names, for the ones to add to be ticked, each then a library of its own. Empty for a library.
+    pub listed: Vec<Listed>,
 }
 
 impl Looked {
@@ -337,6 +340,34 @@ impl Looked {
             in_place: false,
             installed: None,
             manifest: None,
+            listed: Vec::new(),
+        }
+    }
+
+    /// A list of libraries, which is no library to install: a CHECK, as the ones to add are to be ticked first.
+    fn of_list(list: List, manifest: Option<ManifestText>) -> Looked {
+        let offered = list
+            .listed
+            .iter()
+            .filter(|listed| listed.why.is_empty())
+            .count();
+        let count = if offered == 1 {
+            "1 library".to_string()
+        } else {
+            format!("{offered} libraries")
+        };
+
+        Looked {
+            mark: Mark::Check,
+            why: format!(
+                "{} lists {count}. Tick the ones to add, and each comes in as a library of its own.",
+                list.name
+            ),
+            name: list.name,
+            description: list.description,
+            manifest,
+            listed: list.listed,
+            ..Looked::refused(&list.given, String::new())
         }
     }
 }
@@ -345,15 +376,17 @@ fn why_of(kept: &Kept) -> String {
     kept.errors.join("\n")
 }
 
-/// What a library it needs would mean for this project.
+/// What a library it needs would mean for this project. Each by the name it goes by here, as an install finds it: a library
+/// from the repository or the folder a requirement names counts, whatever it is called.
 fn needs_of(library: &Manifest, have: &Map<String, Value>) -> Vec<Need> {
+    let needer = Needer::of(library);
+
     library
         .dependencies()
         .iter()
         .map(|dependency| {
-            let version = have
-                .get(&dependency.name)
-                .map(|entry| text_of(entry, "version"));
+            let name = name_for(dependency, &needer, have, &[]);
+            let version = have.get(&name).map(|entry| text_of(entry, "version"));
             let state = match &version {
                 None => NeedState::Get,
                 Some(version) if dependency.satisfied_by(Some(version)) => NeedState::Here,
@@ -361,7 +394,7 @@ fn needs_of(library: &Manifest, have: &Map<String, Value>) -> Vec<Need> {
             };
 
             Need {
-                name: dependency.name.clone(),
+                name,
                 wanted: dependency.to_string(),
                 state,
                 have: version.unwrap_or_default(),
@@ -410,19 +443,38 @@ fn look_with(
     given: &str,
     kept: &mut Kept,
 ) -> Option<Looked> {
+    // A list of libraries is offered for the picking, and nothing is asked: the window adds each one ticked.
+    match list::read(given, None, &mut client) {
+        Ok(Some(list)) => {
+            let manifest = (!download::is_address(given))
+                .then(|| download::find_root(&paths::resolve(&flow::expand_user(given))))
+                .flatten()
+                .and_then(|root| manifest_of(&root));
+
+            return Some(Looked::of_list(list, manifest));
+        }
+        Ok(None) => {}
+        Err(why) => {
+            kept.error(&why);
+            return None;
+        }
+    }
+
     let request = Request {
         libraries: vec![given.to_string()],
         platform,
         args: args.clone(),
         ..Request::default()
     };
-    let chosen = choose_platform(&request, folder, &mut client, kept)?;
+    let (chosen, _) = choose_platform(&request, folder, &mut client, kept)?;
 
     if !flow::check_platform_args(args, chosen, kept) {
         return None;
     }
 
     let mut session = Session::open(client, chosen, args, folder, false, kept).ok()?;
+    // Nobody is asked here: the install asks which variant, and a look reads the library with each.
+    session.looking = true;
     let mut source = session.stage(given, None)?;
 
     if session.load(&mut source).is_some() {
@@ -503,6 +555,7 @@ fn look_with(
         manifest: manifest_of(&source.root),
         findings: findings.iter().map(Found::from).collect(),
         needs_token: false,
+        listed: Vec::new(),
     })
 }
 

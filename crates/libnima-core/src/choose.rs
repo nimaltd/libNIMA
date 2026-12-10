@@ -65,11 +65,26 @@ pub fn ask(
     many: bool,
     ui: &mut dyn Ui,
 ) -> Option<Vec<String>> {
+    ask_shown(heading, prompt, options, options, many, ui)
+}
+
+/// As ask(), with the line of `shown` for each option in place of the option itself, such as a library's name with its
+/// version and what it is. The answer is still read against the options, so a word of a description picks nothing.
+pub fn ask_shown(
+    heading: &str,
+    prompt: &str,
+    options: &[String],
+    shown: &[String],
+    many: bool,
+    ui: &mut dyn Ui,
+) -> Option<Vec<String>> {
     ui.say(report::blank());
     ui.say(report::note(heading));
 
     for (index, option) in options.iter().enumerate() {
-        ui.say(report::plain(format!("  {:>2}  {option}", index + 1)));
+        let line = shown.get(index).unwrap_or(option);
+
+        ui.say(report::plain(format!("  {:>2}  {line}", index + 1)));
     }
 
     ui.say(report::note(if many {

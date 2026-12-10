@@ -58,6 +58,8 @@ export type Found = { level: Level; message: string; hint: string };
 export type OptionOffered = { name: string; description: string; on: boolean; needs: string[] };
 export type StepOffered = { label: string; description: string; command: string };
 export type Need = { name: string; wanted: string; state: "here" | "update" | "get"; have: string };
+/** A library a list of libraries names: `given` is what adds it, and `why`, when not empty, why it cannot be. */
+export type Listed = { entry: string; given: string; name: string; version: string; description: string; why: string };
 
 export type Looked = {
   given: string;
@@ -78,6 +80,8 @@ export type Looked = {
   installed: string | null;
   manifest: { name: string; text: string } | null;
   needs_token: boolean;
+  /** What a list of libraries names, at the top of a repository of several. Empty for a library. */
+  listed: Listed[];
 };
 
 export type Change = {
@@ -101,6 +105,8 @@ export type Item = {
   options: Record<string, boolean>;
   /** The steps to run, by label. None is ticked until the person has read what it runs. */
   steps: Record<string, boolean>;
+  /** Of a list of libraries, the ones ticked to add, by what adds each. */
+  ticked: Record<string, boolean>;
 };
 
 /** What the project's Change dialog can say, in place of what the engine would find. */
@@ -247,7 +253,7 @@ export function addLibrary(given: string): void {
   if (view.items.some((item) => item.given === text)) {
     return;
   }
-  const item: Item = { id: nextId++, given: text, looked: null, folder: "", options: {}, steps: {} };
+  const item: Item = { id: nextId++, given: text, looked: null, folder: "", options: {}, steps: {}, ticked: {} };
   view.items.push(item);
   void check(item.id);
 }
@@ -280,6 +286,7 @@ export async function check(id: number): Promise<void> {
         installed: null,
         manifest: null,
         needs_token: false,
+        listed: [],
       }) as Looked,
   );
   // It may have left the list while GitHub was asked.
@@ -291,6 +298,28 @@ export async function check(id: number): Promise<void> {
   now.folder = looked.folder;
   now.options = Object.fromEntries(looked.options.map((option) => [option.name, option.on]));
   now.steps = Object.fromEntries(looked.steps.map((step) => [step.label, false]));
+  now.ticked = Object.fromEntries(looked.listed.filter((one) => !one.why).map((one) => [one.given, false]));
+}
+
+/** Whether an item is a list of libraries, which goes in as the ones ticked of it and never whole. */
+export function isList(item: Item): boolean {
+  return item.looked !== null && item.looked.listed.length > 0;
+}
+
+/** Puts the libraries ticked in a list on the list to install, each a library of its own, in the list's place. */
+export function addTicked(id: number): void {
+  const item = view.items.find((one) => one.id === id);
+  if (!item?.looked) {
+    return;
+  }
+  const ticked = item.looked.listed.filter((one) => !one.why && item.ticked[one.given]).map((one) => one.given);
+  if (ticked.length === 0) {
+    return;
+  }
+  removeItem(id);
+  for (const given of ticked) {
+    addLibrary(given);
+  }
 }
 
 /** Checks the whole list again, as when the platform was changed. */
@@ -304,9 +333,9 @@ export function removeItem(id: number): void {
   view.items = view.items.filter((item) => item.id !== id);
 }
 
-/** What can go in: what the check has finished with, and did not refuse. */
+/** What can go in: what the check has finished with, and did not refuse. A list goes in as the ones ticked of it. */
 export function installable(): Item[] {
-  return view.items.filter((item) => item.looked !== null && item.looked.mark !== "no");
+  return view.items.filter((item) => item.looked !== null && item.looked.mark !== "no" && !isList(item));
 }
 
 /** Whether every library on the list has been checked. */
