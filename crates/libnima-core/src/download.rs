@@ -654,6 +654,15 @@ fn entries_of(data: &Mapping) -> Vec<String> {
         });
     }
 
+    // An install writes the version file itself, but the library is checked with the repository's copy of it.
+    if let Some(place) = data
+        .given("version_header")
+        .map(Node::text)
+        .filter(|place| !place.trim().is_empty() && !entries.contains(place))
+    {
+        entries.push(place);
+    }
+
     for dependency in needed {
         if let Some(carried) = dependency
             .as_map()

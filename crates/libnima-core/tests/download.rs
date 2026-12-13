@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 use common::*;
 use libnima_core::download::{Client, DownloadError, cleanup};
+use libnima_core::platform::Platform;
+use libnima_core::{manifest, versionfile};
 
 const MANIFEST: &str = "name: demo\nplatform: stm32\nheaders:\n  - demo.h\nsources:\n  - demo.c\n";
 const SHA: &str = "3f2a9c10000000000000000000000000000000000";
@@ -704,6 +706,34 @@ fn every_option_is_fetched_chosen_or_not() {
     let got = fetched(&mut server.client(), "someone/demo");
 
     assert!(got.join("lfs/demo_lfs.h").is_file());
+}
+
+#[test]
+fn the_version_file_is_fetched_though_only_version_header_names_it() {
+    // Left out, the check of the library said its repository had no copy, on every install from GitHub.
+    let root = tempfile::tempdir().unwrap();
+    let text = format!(
+        "{MANIFEST}version: 1.2.3\nversion_header: src/demo_version.h\nrequires:\n  libnima: 1.5.0\n"
+    );
+    let copy = versionfile::text("demo", "demo_version.h", (1, 2, 3), "").unwrap();
+    let server = serving(root.path(), &text, &[("src/demo_version.h", copy.as_str())]);
+
+    let got = fetched(&mut server.client(), "someone/demo");
+    let library = manifest::load(&got, Some(Platform::Stm32)).unwrap();
+
+    assert!(library.warnings.is_empty(), "{:?}", library.warnings);
+}
+
+#[test]
+fn a_version_file_the_repository_lacks_is_passed_over() {
+    let root = tempfile::tempdir().unwrap();
+    let text = format!("{MANIFEST}version: 1.2.3\nversion_header: src/demo_version.h\n");
+    let server = serving(root.path(), &text, &[]);
+
+    let got = fetched(&mut server.client(), "someone/demo");
+
+    assert!(got.join("demo.c").exists());
+    assert_eq!(listings(&server), 0);
 }
 
 // ----------------------------------------------------------------------------

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A library from GitHub with a `version_header` is fetched with the repository's copy of that file. Every install from GitHub said `is not in the library yet` of a file that was there: it was left out of the download, since an install writes it, and the check of the library then missed it. What was installed was right.
+
 ## 1.6.0
 
 - A library in a folder of a GitHub repository, one of several the repository holds, installs as `owner/repo/folder`, with `@ref` after it as before, or by the address a browser shows for the folder, `https://github.com/owner/repo/tree/main/folder`. Only that folder's files are fetched, and it lands as a library at the top of a repository of its own would. The record keeps `owner/repo/folder` as where it came from, so the window's check for a newer version reads that folder too. A path of three parts that is not on disk, `a/b/c`, is now asked of GitHub, and when GitHub has none either, the error says there is no such folder here as well.
