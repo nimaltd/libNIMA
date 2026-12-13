@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.6.1
 
 - A library from GitHub with a `version_header` is fetched with the repository's copy of that file. Every install from GitHub said `is not in the library yet` of a file that was there: it was left out of the download, since an install writes it, and the check of the library then missed it. What was installed was right.
 
